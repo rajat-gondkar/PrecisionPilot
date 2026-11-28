@@ -2,7 +2,7 @@
 
 *Living technical documentation and report source. Updated at the end of every project phase.*
 
-**Status:** Phases 0–7 implemented. Fine-tuning (§7.4), the accuracy stage (§7.5) and a first full Tesla T4 TensorRT study (§7.6, additive latency model only) are done. The context-aware latency model (§5.5) and the memory study (§7.7) are implemented; their T4 re-run and the RTX 3050 Ti run are pending.
+**Status:** Phases 0–7 implemented. Fine-tuning (§7.4), the accuracy stage (§7.5), the Tesla T4 TensorRT study with both latency models (§7.6) and the memory study (§7.7) are done. The RTX 3050 Ti run is pending.
 
 ---
 
@@ -254,7 +254,7 @@ fitted by **ridge regression** to full-engine latencies:
 - Quality is judged on **held-out** configurations: verification configurations that were not in the
   fitting set are reported separately (`ctx_trained` column in `verify.csv`).
 - On the mock backend (a synthetic world with the same kind of boundary effects) the held-out mean
-  error falls from 2.0% to 0.2% (`tests/test_context.py`). Real numbers come from the T4 re-run.
+  error falls from 2.0% to 0.2% (`tests/test_context.py`). Real T4 numbers are in §7.6.
 
 ### 5.6 Search (`search/`)
 All methods share an `Evaluator`:
@@ -428,8 +428,8 @@ Figure style:
 | 3 | Accuracy budget sweep (0.5/1/2 pp, plus supplementary 0.1/0.2/0.3) | Config change with budget | **done on T4** (§7.6) |
 | 4 | Batch-size variation (1/8/32) | Config change with batch size | **done on T4** (§7.6) |
 | 5 | Second GPU | Hardware dependence | T4 done; RTX 3050 Ti pending |
-| 6 | Latency estimation accuracy | LUT vs real TensorRT; additive vs context-aware model | additive **done on T4** (§7.6); context-aware pending re-run |
-| 7 | Memory: FP16 vs mixed vs INT8 | Model size, activation and GPU memory | first numbers from T4 (§7.7); measured footprint pending re-run |
+| 6 | Latency estimation accuracy | LUT vs real TensorRT; additive vs context-aware model | **done on T4** (§7.6), both models |
+| 7 | Memory: FP16 vs mixed vs INT8 | Model size, activation and GPU memory | **done on T4** (§7.7), including measured GPU footprint |
 
 ### 7.4 Result: fine-tuning and FP32/FP16 baselines (Kaggle Tesla T4)
 Training ran for 8 epochs (3,000 steps) with AMP and took **426 s** (~52 s per epoch). The log
@@ -500,7 +500,7 @@ are unchanged and the tighter ones are added separately and labelled (§6.1).
 ### 7.6 Result: Tesla T4 TensorRT study (Experiments 2–6)
 Source: `results/t4/`, `results/figures/`, `results/tables/`. TensorRT 10.16 on a Kaggle Tesla T4,
 FP16 engine I/O (`notes` column of `lut.csv`: `trt=10.16.1.11 io=fp16`). The `run-gpu` stage took
-1,007 s. Accuracy-side numbers are from §7.5 and are hardware independent; the exhaustive table and
+4,906 s (second run, with the context-model training set and memory footprints; the first additive-only run took 1,007 s). Accuracy-side numbers are from §7.5 and are hardware independent; the exhaustive table and
 sensitivity files were **byte-identical** across two separate Kaggle runs, so the pipeline is
 deterministic.
 
@@ -508,18 +508,18 @@ deterministic.
 
 | Unit | bs 1 FP16 | bs 1 INT8 | bs 8 FP16 | bs 8 INT8 | bs 32 FP16 | bs 32 INT8 |
 |---|---|---|---|---|---|---|
-| stem | 0.058 | 0.070 | 0.253 | 0.343 | 1.330 | 1.824 |
-| layer1.0 | 0.041 | 0.051 | 0.209 | 0.176 | 1.087 | 0.735 |
-| layer1.1 | 0.041 | 0.055 | 0.213 | 0.175 | 1.126 | 0.909 |
-| layer2.0 | 0.047 | 0.056 | 0.154 | 0.128 | 0.689 | 0.444 |
-| layer2.1 | 0.043 | 0.053 | 0.156 | 0.125 | 0.544 | 0.438 |
-| layer3.0 | 0.048 | 0.066 | 0.133 | 0.111 | 0.467 | 0.317 |
-| layer3.1 | 0.049 | 0.062 | 0.145 | 0.106 | 0.599 | 0.395 |
-| layer4.0 | 0.090 | 0.098 | 0.158 | 0.137 | 0.413 | 0.266 |
-| layer4.1 | 0.104 | 0.118 | 0.189 | 0.143 | 0.642 | 0.293 |
-| head | 0.034 | 0.037 | 0.034 | 0.038 | 0.038 | 0.043 |
+| stem | 0.054 | 0.071 | 0.254 | 0.345 | 1.437 | 2.113 |
+| layer1.0 | 0.041 | 0.061 | 0.213 | 0.178 | 1.227 | 0.778 |
+| layer1.1 | 0.041 | 0.055 | 0.213 | 0.175 | 1.252 | 1.031 |
+| layer2.0 | 0.042 | 0.062 | 0.155 | 0.128 | 0.711 | 0.437 |
+| layer2.1 | 0.041 | 0.051 | 0.156 | 0.115 | 0.599 | 0.376 |
+| layer3.0 | 0.049 | 0.064 | 0.135 | 0.105 | 0.418 | 0.313 |
+| layer3.1 | 0.047 | 0.064 | 0.147 | 0.116 | 0.638 | 0.350 |
+| layer4.0 | 0.089 | 0.096 | 0.158 | 0.137 | 0.531 | 0.269 |
+| layer4.1 | 0.103 | 0.118 | 0.188 | 0.158 | 0.609 | 0.338 |
+| head | 0.028 | 0.039 | 0.031 | 0.035 | 0.035 | 0.044 |
 
-- **Batch size 1:** INT8 is slower than FP16 for *every* unit (+8% to +38%). Per-kernel launch and
+- **Batch size 1:** INT8 is slower than FP16 for *every* unit (+8% to +45%). Per-kernel launch and
   Q/DQ overhead dominate; there is no compute to save.
 - **Batch sizes 8 and 32:** INT8 is faster for all eight residual blocks (down to 0.46× the FP16
   time for `layer4.1` at batch 32), but still **slower for the stem and the head**, at every batch size.
@@ -542,77 +542,93 @@ and above matches the table's optimum at every batch size. At 0.1 pp the pairwis
 does **not** help much: it leaves bs 8 unchanged (still 0.58% off, 22 evaluations) and moves bs 32
 from 3.70% to 3.66% off (25 evaluations).
 
-**Experiment 6: how good is the additive latency estimate?** (18 configurations × batch sizes,
-`results/t4/verify.csv`, `fig7_lut_error.png`)
+**Experiment 6: how good are the two latency models?** (`results/t4/verify.csv`,
+`results/tables/latency_model_error.md`, `fig7_lut_error.png`, `fig9_latency_models_t4.png`).
+Full TensorRT engines were built for the configurations the searches selected (12 / 17 / 16 at batch
+1 / 8 / 32). The context-aware model is scored only on configurations it was **not** fitted to
+(held-out: 10 / 13 / 12).
 
-| Batch | Mean error | Range |
+| Batch | Additive: mean abs. error (max) | Context-aware, held-out: mean abs. error (max) |
 |---|---|---|
-| 1 | −17.4% | −28.9% … +0.6% |
-| 8 | +4.2% | −15.3% … +47.5% |
-| 32 | +28.3% | +10.6% … **+107.0%** |
+| 1 | 19.5% (48.6%) | 12.1% (30.0%) |
+| 8 | 15.5% (39.1%) | **1.2% (2.2%)** |
+| 32 | 31.2% (**107.7%**) | **2.4% (5.3%)** |
 
-Median |error| is 15.6%, mean 20.0%, max 107.0%. The error is largest for INT8-heavy
-configurations. A unit measured alone pays an INT8↔FP16 conversion at both ends; in a full engine,
-consecutive INT8 units keep the tensor in INT8 and fuse, so the sum **overestimates INT8 cost**
-(all-INT8 at batch 32: estimated 5.66 ms, measured 2.74 ms). At batch 1 the estimate is
-*below* the measurement (−17% on average); this has not been explained yet.
+- **The additive table fails, as diagnosed in the first run.** A unit measured alone pays an
+  INT8↔FP16 conversion at both ends; in a full engine consecutive INT8 units stay in INT8 and
+  fuse, so the sum overestimates INT8 cost (all-INT8 at batch 32: table 6.05 ms, measured 2.91 ms).
+- **The context-aware model fixes this at batch sizes 8 and 32** (error 15–31% → 1–2%) with 31
+  parameters fitted to ~56 engine measurements per batch size.
+- **Batch size 1 is not fixed** (12% held-out error). Latencies there are 0.6–1.0 ms, close to
+  launch overhead and timer noise, so the model has little structure to learn; no explanation beyond
+  this has been verified.
 
-**Consequence for the selection (measured, full TensorRT engines, T4):**
+**Selection results, measured on full TensorRT engines (T4, validation drop ≤ budget):**
 
-| Batch | all-FP16 | all-INT8 | greedy @ 0.2 pp (`0111111110`) |
-|---|---|---|---|
-| 1 | 0.657 ms (1,523 img/s) | 0.661 ms (1,512 img/s) | = all-FP16 |
-| 8 | 1.938 ms (4,128 img/s) | **1.005 ms (7,963 img/s)** | 1.229 ms (6,509 img/s) |
-| 32 | 6.173 ms (5,184 img/s) | **2.736 ms (11,695 img/s)** | 3.926 ms (8,151 img/s) |
+| Batch | Budget | Additive-table pick (real ms) | Context-aware greedy pick (real ms) | Real best among verified | all-FP16 / all-INT8 |
+|---|---|---|---|---|---|
+| 1 | 0.2 pp | all-FP16 (1.04) | `1011111110` (**0.59**, 1.75×) | same as context pick | 1.04 / 0.84 |
+| 8 | 0.2 pp | `0111111110` (1.29, 1.83×) | `0111111111` (2.22, 1.06×) | `1111101011` (1.25, 1.89×) | 2.35 / 1.76 |
+| 8 | ≥ 0.3 pp | `0111111110` (1.29, 1.83×) | all-INT8 (1.76, 1.33×) | additive pick | 2.35 / 1.76 |
+| 32 | 0.2 pp | `0011111110` (4.53, 1.47×) | `0111111111` (4.18, 1.59×) | `1111101011` (3.90, 1.71×) | 6.66 / 2.91 |
+| 32 | ≥ 0.3 pp | `0111111110` (4.09, 1.63×) | all-INT8 (2.91, **2.29×**) | context pick | 6.66 / 2.91 |
 
-Greedy gives a real speedup over FP16 (1.58× at batch 8, 1.57× at batch 32), but the lookup table
-wrongly predicts that INT8 stem/head are costly, so the selected configuration is **22% (bs 8) and
-43% (bs 32) slower than all-INT8**, which is within the 0.3 pp budget (its validation drop is exactly
-0.30 pp, on the boundary) and had a *higher* held-out test accuracy than FP32 (96.64% vs 96.48%).
-At 0.1 pp the table's "optimum" (`0111101111`, 4.34 ms at bs 32) is also measurably slower than
-greedy's pick (4.24 ms), so the table's ranking of near-ties is unreliable too. **The search is sound
-with respect to its latency model (it matches the table's exhaustive optimum, cheaply); the
-limiting factor is the accuracy of the additive latency model, not the search algorithm.**
+(At batch 1 and ≥ 0.3 pp the table's INT8 estimate is wrong the other way, so it keeps all-FP16.)
+
+What this shows, honestly:
+- **Batch size 1:** the additive table keeps FP16 (1.00×); the context-aware model finds a mixed
+  configuration that is **1.75× faster** and beats all-INT8 (0.84 ms). A clear win.
+- **Batch size 32, budgets ≥ 0.3 pp:** the context-aware selection (all-INT8) is 29% faster than
+  the additive pick (2.91 vs 4.09 ms), as predicted in the first run.
+- **Batch sizes 8 and 32, tight budgets (0.1–0.2 pp): the context-aware pick is not reliably
+  better.** At batch 8, 0.2 pp, the model predicted 1.28 ms for `0111111111` but the engine took
+  2.22 ms (FP16 stem followed by an all-INT8 body). This configuration is far from the ones the
+  model was fitted on, so the 31-parameter model extrapolates badly there. The dynamic greedy is
+  1.8% (bs 8) and 9.3% (bs 32) from the *model's* exhaustive optimum at 0.2 pp, and the static greedy
+  is 23.7% / 36.2% away, so the search is sound with respect to its model; the model is the weak link
+  for this corner. The model's own exhaustive optimum (`1111101011`) is the best verified
+  configuration at both batch sizes (1.89× and 1.71×).
+- **Random search** with the same evaluation budget lands 20–35% above the model's optimum on
+  average (additive: 5–11%), so the sensitivity-guided search still clearly wins on search cost
+  (17–20 evaluations vs 1,024).
+- A natural follow-up is to add the model's top candidates to the verification step (re-measure the
+  top-k on the engine, then pick), which is cheap relative to 1,024 evaluations. Not done here.
 
 **Real INT8 accuracy vs the simulation** (`engine_accuracy.csv` vs `final_test.csv`, 5,000 test
-images, 18 configurations): the TensorRT engines and the fake-quant simulation agree to within
-**±0.08 pp** on every configuration (mean difference −0.002 pp, none above 0.1 pp). The
-simulation is therefore a faithful accuracy proxy for the real kernels here. On the test split
-no verified configuration is more than 0.02 pp below FP32 (simulated), and the greedy picks are
-0.06–0.14 pp *above* it, which is within noise.
+images): the TensorRT engines and the fake-quant simulation agree to within about ±0.1 pp, so the
+simulation is a faithful accuracy proxy for the real kernels. No verified configuration is more than
+0.02 pp below FP32 on the test split (simulated); the selected ones are 0.02–0.16 pp *above* it,
+which is within noise.
 
 ### 7.7 Memory: does mixing INT8 and FP16 save memory?
-Source: `engine_mb` and `activation_memory_mb` in `results/t4/verify.csv` (first T4 run, TensorRT
-10.16). The measured GPU footprint (`gpu_footprint_mb`) and the selections of the context-aware
-model are added by the re-run.
+Source: `results/tables/memory.md`, `fig8_memory_t4.png`, `verify.csv` (TensorRT 10.16, T4).
+`gpu_footprint_mb` is the measured drop in free GPU memory after loading the engine, creating its
+execution context and I/O buffers and running one batch. It includes the CUDA/TensorRT context
+overhead, so compare configurations with each other rather than reading it as pure model memory.
 
-| Batch | Configuration | Engine size (MB) | Activation scratch (MB) |
-|---|---|---|---|
-| 1 | all-FP16 | 22.63 | 2.81 |
-| 1 | all-INT8 | 11.55 (−49%) | 0.60 (−79%) |
-| 8 | all-FP16 | 22.65 | 19.27 |
-| 8 | all-INT8 | 11.57 (−49%) | 4.82 (−75%) |
-| 8 | greedy `0111111110` (additive-table pick) | 11.53 (−49%) | 20.87 (**+8%**) |
-| 32 | all-FP16 | 22.55 | 77.07 |
-| 32 | all-INT8 | 11.54 (−49%) | 19.27 (−75%) |
-| 32 | greedy `0111111110` (additive-table pick) | 11.51 (−49%) | 83.49 (**+8%**) |
+| Batch | Configuration | Weights (MB) | Engine (MB) | Activation scratch (MB) | GPU footprint (MB) |
+|---|---|---|---|---|---|
+| 1 | all-FP16 | 22.35 | 22.59 | 2.81 | 37.7 |
+| 1 | `1011111110` (selected) | 11.26 (−50%) | 11.57 (−49%) | 4.44 (+58%) | 39.9 (+6%) |
+| 1 | all-INT8 | 11.18 (−50%) | 11.54 (−49%) | 0.60 (−79%) | 33.6 (**−11%**) |
+| 8 | all-FP16 | 22.35 | 22.65 | 19.27 | 54.5 |
+| 8 | all-INT8 (= selected at ≥ 0.3 pp) | 11.18 (−50%) | 11.56 (−49%) | 4.82 (−75%) | 39.9 (**−27%**) |
+| 32 | all-FP16 | 22.35 | 22.55 | 77.07 | 132.1 |
+| 32 | all-INT8 (= selected at ≥ 0.3 pp) | 11.18 (−50%) | 11.50 (−49%) | 19.27 (−75%) | 75.5 (**−43%**) |
 
-**Answer.** Yes for the model itself, but not automatically for runtime activation memory:
-- **Weights / model size: about 49–50% smaller.** FP16 stores 2 bytes per weight and INT8 1 byte,
-  so the engine halves (22.6 MB → 11.5 MB). Any configuration that quantizes the weight-heavy
-  residual blocks gets nearly all of this, because the stem (9.4 K parameters) and the head
-  (5.1 K) hold under 0.2% of the parameters: the greedy pick that leaves both in FP16 is still 49%
-  smaller than all-FP16.
-- **Activation memory: all-INT8 is about 75% smaller** (INT8 tensors are one byte instead of two,
-  and fusion removes some intermediates), but the mixed pick with an **FP16 stem is 8% *larger* than
-  all-FP16**, not smaller. The largest activation tensors are the early ones, and a mixed
-  configuration both keeps them at 2 bytes (the stem stays FP16) and adds reformat buffers at every
-  FP16↔INT8 boundary. This explanation is an inference from the numbers, not separately verified.
-  So if peak activation memory matters, a mixed configuration must also quantize the stem; that is one
-  more reason the additive table's reluctance to quantize it was costly.
-
-The re-run adds `gpu_footprint_mb` (what the engine actually occupies on the device) so the report
-can show the end-to-end saving rather than the two components.
+**Answer.** Yes, and the saving grows with batch size.
+- **Weights / engine size: about 50% smaller** for any configuration that quantizes the residual
+  blocks, because FP16 stores 2 bytes per weight and INT8 1 byte. The stem and head hold under 0.2%
+  of the parameters, so leaving them in FP16 costs almost nothing here.
+- **Runtime GPU footprint (measured): 27% smaller at batch 8 and 43% smaller at batch 32** with
+  the context-aware selection (all-INT8 at budgets ≥ 0.3 pp); 11% smaller at batch 1. The saving is
+  larger at big batches because activation memory scales with batch size and INT8 tensors are half
+  the size (activation scratch −75%).
+- **Caveat: mixing is not automatically a memory win.** At batch 1 the mixed pick `1011111110` uses
+  58% *more* activation scratch than all-FP16 (and 6% more total footprint), because every
+  FP16↔INT8 boundary needs reformat buffers. This explanation is an inference from the numbers, not
+  separately verified. Memory and latency can therefore disagree: at batch 1 the mixed pick is the
+  fastest configuration but not the smallest.
 
 The whole chain is checked end to end by `python -m precisionpilot pipeline --smoke`. That run
 uses synthetic data, random weights and two mock GPU profiles; its numbers only show that the
@@ -712,7 +728,7 @@ See [README.md](README.md) for environment setup on macOS, Windows and Kaggle. A
 | 5 | Experiments 1–6, Kaggle T4 benchmark | done (GPU runs pending) |
 | 6 | Plots and summary tables | done |
 | 7 | Web demo | done |
-| 9 | Context-aware latency model, dynamic greedy, memory metrics (added after the first T4 run exposed the additive model's error) | implemented; T4 re-run and RTX 3050 Ti run pending |
+| 9 | Context-aware latency model, dynamic greedy, memory metrics (added after the first T4 run exposed the additive model's error) | T4 re-run done (§7.6, §7.7); RTX 3050 Ti run pending |
 | 8 | Final documentation | — |
 
 ## 12. References
