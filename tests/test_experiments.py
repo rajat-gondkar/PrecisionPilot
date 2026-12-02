@@ -92,10 +92,12 @@ def test_smoke_pipeline_end_to_end(smoke_results):
     for f in ["accuracy/reference.json", "accuracy/accuracy_table.csv",
               "accuracy/sensitivity.csv", "accuracy/final_test.csv",
               "mockampere/lut.csv", "mockampere/search_results.csv",
-              "mockturing/verify.csv", "tables/summary.md", "figures/fig5_heatmap_gpus.png",
-              "mockampere/ctx_train.csv", "mockampere/ctx_model.csv",
-              "tables/memory.md", "tables/latency_model_error.md", "tables/latency_model_comparison.md",
-              "figures/fig8_memory_mockampere.png", "figures/fig9_latency_models_mockampere.png"]:
+              "mockturing/verify.csv", "tables/summary.md", "tables/headline.md",
+              "mockampere/ctx_train.csv", "mockampere/ctx_model.csv", "tables/story.json",
+              "tables/memory.md", "tables/latency_error_summary.md", "tables/final_picks.md",
+              "figures/fig1_sensitivity.png", "figures/fig2_search_cost_mockampere.png",
+              "figures/fig3_layouts_mockampere.png", "figures/fig4_latency_model_mockampere.png",
+              "figures/fig5_memory_mockampere.png", "figures/fig6_speedups_mockampere.png"]:
         assert (tmp_path / f).exists(), f
     res = pd.read_csv(tmp_path / "mockampere" / "search_results.csv", dtype={"config": str})
     assert res.config.str.len().eq(10).all()
@@ -110,7 +112,13 @@ def test_smoke_pipeline_end_to_end(smoke_results):
     train = pd.read_csv(tmp_path / "mockampere" / "ctx_train.csv")
     assert {"gpu_footprint_mb", "activation_memory_mb"} <= set(train.columns)
     mem = pd.read_csv(tmp_path / "tables" / "memory.csv")
-    assert (mem[mem.name == "all-INT8"].model_mb_saving_pct.round() == 50).all()
+    assert (mem[mem.method == "all-INT8"].engine_mb_saving_pct > 45).all()
+    head = pd.read_csv(tmp_path / "tables" / "headline.csv", dtype={"config": str})
+    assert set(head.method) == {"all-FP16", "all-INT8", "Original method", "PrecisionPilot"}
+    # PrecisionPilot's final pick is the fastest *measured* member of its shortlist
+    picks = pd.read_csv(tmp_path / "tables" / "final_picks.csv", dtype={"config": str})
+    assert picks.measured_ms.notna().all() and (picks.n_timed >= 1).all()
+    assert (picks.measured_ms <= picks.search_pick_ms + 1e-12).all()
     assert torch.get_num_threads() == 2
 
 

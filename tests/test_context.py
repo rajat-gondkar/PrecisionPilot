@@ -2,7 +2,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from precisionpilot.analysis.compare import latency_model_table, lut_error_summary, memory_table
+from precisionpilot.analysis.compare import (
+    final_picks,
+    headline_table,
+    latency_error_summary,
+    latency_error_table,
+    measurements,
+    memory_table,
+)
 from precisionpilot.latency.backends.mock import MockBackend
 from precisionpilot.latency.context import (
     ContextLatencyModel,
@@ -130,49 +137,64 @@ def test_lut_model_size_uses_two_and_one_bytes_per_param(mock_world):
 
 
 # ------------------------------------------------------------------ comparison tables
-def _frames():
+def _gpu():
+    """One GPU's result files in miniature: the search picked 0111111111, but its shortlist also
+    holds 1111111110, which is *measured* faster (the latency model was wrong about it)."""
     res = pd.DataFrame([
         {"gpu": "g", "batch_size": 8, "budget_pp": 1.0, "latency_model": m, "method": meth,
-         "config": cfg, "n_int8": cfg.count("1"), "model_mb": mb, "drop_pp": 0.0,
-         "feasible": True, "n_evals": 18, "est_latency_ms": 1.0}
+         "config": cfg, "n_int8": cfg.count("1"), "model_mb": mb, "drop_pp": 0.1,
+         "feasible": True, "n_evals": 20, "est_latency_ms": 1.0}
         for m in ("additive", "context")
         for meth, cfg, mb in (("all-fp16", "0" * 10, 22.0), ("all-int8", "1" * 10, 11.0),
                               ("greedy-skip", "0111111110", 11.4),
-                              ("greedy-dyn", "1111111111", 11.0))])
+                              ("pilot", "0111111111", 11.1))])
+    short = pd.DataFrame([
+        {"gpu": "g", "batch_size": 8, "budget_pp": 1.0, "latency_model": "context", "rank": i,
+         "config": c, "predicted_ms": p, "val_acc": 95.0, "drop_pp": 0.1, "n_evals": 20,
+         "is_pick": i == 0}
+        for i, (c, p) in enumerate((("0111111111", 1.0), ("1111111110", 1.05)))])
     ver = pd.DataFrame([
-        {"gpu": "g", "batch_size": 8, "config": c, "measured_median_ms": ms, "engine_mb": e,
-         "activation_memory_mb": a, "gpu_footprint_mb": e + a + 1, "error_pct": err,
-         "ctx_estimated_ms": ms, "ctx_error_pct": 1.0, "ctx_trained": tr}
-        for c, ms, e, a, err, tr in (("0" * 10, 2.0, 22.6, 19.0, -15.0, True),
-                                     ("1" * 10, 1.0, 11.5, 4.8, 47.0, True),
-                                     ("0111111110", 1.2, 11.5, 20.9, 12.0, False))])
-    return res, ver
+        {"gpu": "g", "batch_size": 8, "config": c, "measured_median_ms": ms,
+         "estimated_ms": est, "engine_mb": e, "activation_memory_mb": a,
+         "gpu_footprint_mb": e + a + 1, "ctx_estimated_ms": ms * 1.01, "ctx_trained": tr}
+        for c, ms, est, e, a, tr in (("0" * 10, 2.0, 1.7, 22.6, 19.0, True),
+                                     ("1" * 10, 1.0, 1.47, 11.5, 4.8, True),
+                                     ("0111111110", 1.2, 1.34, 11.5, 20.9, False),
+                                     ("0111111111", 2.2, 1.0, 11.5, 19.0, False))])
+    train = pd.DataFrame([{"batch_size": 8, "config": "1111111110", "median_ms": 0.98,
+                           "engine_mb": 11.5, "activation_memory_mb": 4.8,
+                           "gpu_footprint_mb": 40.0}])
+    return {"gpu": "g", "results": res, "verify": ver, "train": train, "shortlist": short,
+            "curve": None, "lut": None}
 
 
-def test_memory_table_savings_and_selection():
-    res, ver = _frames()
-    mem = memory_table(res, ver, 1.0)
-    assert list(mem.name) == ["all-FP16", "selected", "all-INT8"]
-    sel = mem[mem.name == "selected"].iloc[0]
-    assert sel.config == "1" * 10                       # greedy-dyn of the context model
-    fp16 = mem[mem.name == "all-FP16"].iloc[0]
-    assert fp16.model_mb_saving_pct == 0
-    i8 = mem[mem.name == "all-INT8"].iloc[0]
-    assert i8.model_mb_saving_pct == pytest.approx(50.0)
+def test_measurements_merge_fit_and_verification_sets():
+    m = measurements(_gpu())
+    assert len(m) == 5 and set(m.source) == {"fit", "verify"}
+    assert m[m.config == "1111111110"].measured_ms.iloc[0] == 0.98
+
+
+def test_final_pick_is_the_fastest_measured_shortlist_member():
+    p = final_picks(_gpu()).iloc[0]
+    assert p.search_pick == "0111111111" and p.search_pick_ms == 2.2
+    assert p.config == "1111111110" and p.measured_ms == 0.98 and p.changed_by_timing
+
+
+def test_headline_and_memory_tables():
+    head = headline_table(_gpu())
+    pilot = head[head.method == "PrecisionPilot"].iloc[0]
+    assert pilot.speedup_vs_fp16 == pytest.approx(2.0 / 0.98)
+    orig = head[head.method == "Original method"].iloc[0]
+    assert orig.config == "0111111110" and orig.measured_ms == 1.2
+    mem = memory_table(head, 1.0)
+    assert list(mem.method) == ["all-FP16", "PrecisionPilot", "all-INT8"]
+    assert mem.iloc[0].engine_mb_saving_pct == 0
+    i8 = mem[mem.method == "all-INT8"].iloc[0]
     assert i8.activation_memory_mb_saving_pct == pytest.approx(100 * (1 - 4.8 / 19.0))
 
 
-def test_latency_model_table_joins_real_measurements():
-    res, ver = _frames()
-    t = latency_model_table(res, ver)
-    g = t[(t.latency_model == "additive") & (t.method == "greedy-skip")].iloc[0]
-    assert g.measured_ms == 1.2 and g.real_speedup_vs_fp16 == pytest.approx(2.0 / 1.2)
-    d = t[(t.latency_model == "context") & (t.method == "greedy-dyn")].iloc[0]
-    assert d.measured_ms == 1.0 and d.real_speedup_vs_fp16 == pytest.approx(2.0)
-
-
-def test_lut_error_summary_reports_only_held_out_context_error():
-    _, ver = _frames()
-    s = lut_error_summary(ver).iloc[0]
-    assert s.n == 3 and s.context_n_heldout == 1
-    assert s.additive_max_abs_pct == 47.0 and s.context_mean_abs_pct == 1.0
+def test_latency_error_reports_only_held_out_context_error():
+    s = latency_error_summary(latency_error_table(_gpu())).iloc[0]
+    assert s.n == 4 and s.context_n_heldout == 2
+    assert s.additive_max_abs_pct == pytest.approx(100 * 1.2 / 2.2)
+    assert s.context_mean_abs_pct == pytest.approx(1.0)

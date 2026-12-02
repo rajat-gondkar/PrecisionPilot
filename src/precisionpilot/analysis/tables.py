@@ -4,7 +4,15 @@ from __future__ import annotations
 
 import pandas as pd
 
-from precisionpilot.analysis.style import METHOD_LABELS
+METHOD_LABELS = {
+    "pilot": "PrecisionPilot",
+    "greedy-skip": "Original greedy (ablation)",
+    "greedy-dyn": "Dynamic greedy, top-1 ranked (ablation)",
+    "random": "Random search (same evaluations)",
+    "exhaustive": "Exhaustive (optimum)",
+    "all-fp16": "All-FP16",
+    "all-int8": "All-INT8",
+}
 
 SUMMARY_METHODS = ["all-fp16", "all-int8", "pilot", "greedy-skip", "greedy-dyn", "random",
                    "exhaustive"]

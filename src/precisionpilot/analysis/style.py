@@ -1,7 +1,7 @@
 """Shared figure style (static report figures, light surface).
 
-Palette: validated reference categorical order; slots 1-3 only for co-plotted method
-series (the all-pairs-safe subset). Baselines are neutral gray + direct labels.
+Palette: validated reference categorical order; slots 1-3 only (the all-pairs-safe subset).
+Baselines are neutral gray.
 """
 
 from __future__ import annotations
@@ -18,23 +18,12 @@ GRID = "#e6e6e6"
 NEUTRAL = "#9c9c9c"
 NEUTRAL_LIGHT = "#d9d9d9"
 
-METHOD_COLORS = {
-    "greedy-skip": "#257de0",     # slot 1 blue   - proposed
-    "greedy-skip+ls": "#257de0",
-    "greedy-dyn": "#257de0",
-    "greedy-stop": "#257de0",
-    "random": "#f47230",          # slot 2 orange
-    "exhaustive": "#00b894",      # slot 3 aqua
-}
-METHOD_LABELS = {
-    "greedy-skip": "Sensitivity-guided greedy (ours)",
-    "greedy-stop": "Greedy, stop at first violation",
-    "greedy-skip+ls": "Greedy + local search",
-    "greedy-dyn": "Context-aware greedy (ours)",
-    "random": "Random search (same evals)",
-    "exhaustive": "Exhaustive (optimum)",
-    "all-fp16": "All-FP16",
-    "all-int8": "All-INT8",
+# categorical slots in fixed order: PrecisionPilot blue, original method orange, optimum aqua
+COLORS = {
+    "pilot": "#257de0",           # slot 1 blue   - PrecisionPilot
+    "greedy-skip": "#f47230",     # slot 2 orange - the outline's original method
+    "random": "#9c9c9c",          # neutral       - baseline
+    "exhaustive": "#00b894",      # slot 3 aqua   - optimum / all-INT8
 }
 SEQ_LIGHT = "#cce3fd"   # blue 100  -> FP16 cells
 SEQ_DARK = "#1b64be"    # blue 550  -> INT8 cells
