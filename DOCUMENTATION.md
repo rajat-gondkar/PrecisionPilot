@@ -2,11 +2,9 @@
 
 *Living technical documentation and report source. Updated at the end of every project phase.*
 
-**Status:** All phases are implemented. Fine-tuning (§7.4), the accuracy stage (§7.5), the Tesla T4 TensorRT
-study (§7.6) and the memory study (§7.7) are done (T4 run 2). The project was then reworked into
-**PrecisionPilot** (§0, §5.6): KL-ranked search on 5,000 images, a measured shortlist and memory/RAM metrics.
-**T4 run 3**, which measures that method end to end, and the RTX 3050 Ti run are pending. Numbers marked
-*(run 2)* will be replaced by run-3 numbers.
+**Status:** All phases are implemented. **T4 run 3** measures PrecisionPilot end to end on a Kaggle
+Tesla T4 (§7.5.1, §7.6.1, §7.7). The earlier runs 1–2, which motivated the rework, are kept as
+labelled history. The RTX 3050 Ti run is pending.
 
 ---
 
@@ -43,30 +41,46 @@ without testing all of them?*
 | 3. **Search** | From all-FP16, repeatedly switch the block with the best *predicted speed gain per unit of output change*, while accuracy stays within the budget | ~5–10 checks |
 | 4. **Verify** | Time the pick and the model's next-fastest feasible layouts (5 in total) on real engines and keep the fastest *measured* one | ≤ 30 checks + 5 engines |
 
-**Headline results** *(Tesla T4, TensorRT 10, run 2; run 3 pending)*:
-- **Speed:** 1.75× faster than all-FP16 at batch 1, where the original additive method kept
-  everything in FP16 (1.00×), and 2.29× at batch 32 (§7.6).
-- **Memory:** run-time GPU memory falls by 43% at batch 32 and 27% at batch 8. Weights are 50%
-  smaller in every INT8-heavy layout (§7.7).
-- **Accuracy:** every selected layout is within ±0.2 pp of FP32 on 5,000 held-out test images, and
-  real TensorRT INT8 accuracy matches the simulation to ±0.1 pp.
-- **Search cost:** 16–20 accuracy checks instead of 1,024. Random search with the same number of
-  checks ends 5–35% slower than the optimum on average.
-- **Batch size matters:** the best layout changes with batch size, as the figures show. At batch 1
-  INT8 is slower for every block in isolation, yet a mostly-INT8 layout still wins in a full engine.
+**Headline results** *(Tesla T4, TensorRT 10.16, run 3; every time is a real engine)*:
+
+| Batch | all-FP16 | all-INT8 | Original method | **PrecisionPilot** | PrecisionPilot GPU memory vs FP16 |
+|---|---|---|---|---|---|
+| 1 | 1.04 ms | 0.85 ms (1.22×) | 1.04 ms (1.00×) | **0.52 ms (1.98×)** | 38 MB, ±0% |
+| 8 | 2.07 ms | 1.75 ms (1.18×) | 1.35 ms (1.53×) | **1.29 ms (1.61×)** | 40 MB, −27% |
+| 32 | 6.75 ms | 3.03 ms (2.23×) | 4.51 ms (1.50×) | **3.03 ms (2.23×)** | 75 MB, −43% |
+
+*(1 pp budget. At the tight 0.1 pp budget all-INT8 is not allowed, and PrecisionPilot still
+reaches 1.98× / 1.59× / 2.04×.)*
+
+- **Speed:** PrecisionPilot is the fastest or tied for fastest in **17 of 18** settings (3 batch
+  sizes × 6 budgets). At batch 1 the original method keeps everything in FP16, because every
+  block is slower in INT8 when timed alone. PrecisionPilot finds a layout twice as fast.
+- **Step 4 earns its place:** timing the shortlist changed the final answer in 10 of 18 settings.
+  It made the result 10% faster at batch 1 and 26–29% faster at batch 8 than the search's own
+  pick.
+- **Search cost:** 18–25 accuracy checks (50 at the 0.1 pp budget) instead of 1,024. The search
+  always reached the latency model's optimum. Random search given as many checks lands 15–40%
+  slower on average.
+- **Memory:** run-time GPU memory falls by 27% at batch 8 and 43% at batch 32, and weights by
+  44–49%.
+- **Accuracy:** every measured layout is within 0.02 pp of FP32 on 5,000 held-out test images
+  (most are slightly above it). Real TensorRT INT8 accuracy matches the simulation within 0.10 pp
+  over 32 engines.
+- **The layout depends on batch size:** at batch 1 the stem, `layer1.0` and the head stay FP16; at
+  batch 8 only `layer3.1` does; at batch 32 everything is INT8.
 
 **What did not work** *(kept in the report)*:
-- Per-block timings do not add up; the additive table is off by up to 107%. This is why step 2
-  models the switch costs.
-- The fitted model can still extrapolate badly, as at batch 8 with a 0.2 pp budget. This is why
-  step 4 times the shortlist.
-- A first-and-last-layer fragility was expected but not observed with careful INT8. A naive recipe
-  is reported as an ablation (§7.5).
+- Per-block timings do not add up: the additive table is off by 16–60% on average and up to
+  113%. The context-aware model is off by 1.6–6.4% on layouts it never saw.
+- **One loss:** batch 8 at a 0.2 pp budget. All five shortlisted layouts were predicted at about
+  1.0 ms but measured 1.75–2.0 ms, so PrecisionPilot (1.75 ms) lost to the original method
+  (1.35 ms). Step 4 only helps if at least one good layout reaches the shortlist.
+- INT8 is close to free for this model: the worst of all 1,024 layouts loses only 0.28 pp. Only
+  the 0.1 and 0.2 pp budgets exclude anything, which is why they were added (§6.1).
 
-**Does it use less normal RAM (host memory)?** No, not in a way that depends on precision. The
-weights and activations live on the GPU. The process's host RAM is dominated by the CUDA/TensorRT
-runtime, and the per-engine increase is measured (`host_ram_mb`) only to show that it does not
-change with the layout (§7.7). **GPU memory is the number that matters.**
+**Does it use less normal RAM (host memory)?** No. Loading an engine increases the process's
+RAM by **0 MB** for 210 of 213 engines and by at most 2.5 MB for the rest, whatever the layout.
+Weights and activations live on the GPU, and precision changes GPU memory, not RAM (§7.7).
 
 **Figures** (`results/figures/`, one question each, §7.2): 1 which blocks INT8 disturbs ·
 2 checks needed to get near the optimum · 3 the chosen layout per batch size · 4 why per-block
@@ -522,13 +536,13 @@ Figure style:
 | # | Experiment | What it shows | Status |
 |---|---|---|---|
 | 1 | Per-unit sensitivity scan | Which units are fragile | **done** (§7.5) |
-| 2 | Search cost vs result quality | Evaluations vs final latency (main chart) | **done on T4** (§7.6); PrecisionPilot in run 3 |
+| 2 | Search cost vs result quality | Evaluations vs final latency (main chart) | **done on T4** (§7.6.1) |
 | 3 | Accuracy budget sweep (0.5/1/2 pp, plus supplementary 0.1/0.2/0.3) | Config change with budget | **done on T4** (§7.6) |
 | 4 | Batch-size variation (1/8/32) | Config change with batch size | **done on T4** (§7.6) |
 | 5 | Second GPU | Hardware dependence | T4 done; RTX 3050 Ti pending |
 | 6 | Latency estimation accuracy | LUT vs real TensorRT; additive vs context-aware model | **done on T4** (§7.6), both models |
-| 7 | Memory: FP16 vs mixed vs INT8 | Model size, activation and GPU memory, host RAM | **done on T4** (§7.7); host RAM in run 3 |
-| 8 | INT8 recipe ablation | Careful vs naive post-training quantization | run 3 |
+| 7 | Memory: FP16 vs mixed vs INT8 | Model size, activation and GPU memory, host RAM | **done on T4** (§7.7) |
+| 8 | INT8 recipe ablation | Careful vs naive post-training quantization | **done** (§7.5.1) |
 
 ### 7.4 Result: fine-tuning and FP32/FP16 baselines (Kaggle Tesla T4)
 Training ran for 8 epochs (3,000 steps) with AMP and took **426 s** (~52 s per epoch). The log
@@ -557,9 +571,52 @@ safe reference precision and the accuracy budget is effectively spent on INT8 al
 Source: `results/baselines/baselines_t4.json`.
 
 ### 7.5 Result: INT8 accuracy on the Tesla T4 (Experiment 1 and the exhaustive table)
+
+#### 7.5.1 Run 3: 5,000 images, KL ranking and the recipe ablation
+Source: `results/accuracy/` (`run-accuracy`, 693 s on the T4). All searches and the exhaustive table
+now use all 5,000 validation images (0.02 pp per image).
+
+**Per-block sensitivity** (one block INT8, the rest FP16; `fig1_sensitivity.png`):
+
+| Block | stem | layer1.0 | layer1.1 | layer2.0 | layer2.1 | layer3.0 | layer3.1 | layer4.0 | layer4.1 | head |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Accuracy drop (pp) | +0.06 | +0.12 | −0.02 | +0.04 | +0.02 | 0.00 | +0.04 | −0.04 | +0.04 | 0.00 |
+| 95% interval | [0.00, 0.14] | [−0.02, 0.30] | [−0.10, 0.06] | [−0.02, 0.12] | [−0.02, 0.10] | [−0.06, 0.06] | [−0.04, 0.12] | [−0.10, 0.00] | [0.00, 0.10] | [0.00, 0.00] |
+| KL from FP32 (×10⁻⁴) | 1.19 | 5.70 | 0.84 | 0.78 | 0.68 | 0.99 | 1.05 | 2.06 | **10.9** | 0.22 |
+| Top-1 flips (%) | 0.10 | 0.36 | 0.12 | 0.10 | 0.10 | 0.08 | 0.16 | 0.10 | 0.02 | 0.04 |
+
+- **Every accuracy interval but one contains zero.** The accuracy drop cannot rank the blocks: its
+  ranking reproduces across bootstrap resamples with a Spearman correlation of only **0.75**.
+- **KL can rank them** (rank stability **0.99**). It separates the blocks by a factor of 50, with
+  `layer4.1` and `layer1.0` the most disturbed and the head the least. This is the evidence for
+  ranking by KL in step 1.
+- KL and accuracy measure different things. `layer4.1` changes the output distribution most yet
+  flips the fewest predictions (0.02%). It shifts confidence without changing the top class.
+
+**How many layouts fit the budget** (out of 1,024, 5,000 images):
+
+| Budget (pp) | 0 | 0.1 | 0.2 | **0.3** | **0.5** | **1.0** | **2.0** |
+|---|---|---|---|---|---|---|---|
+| Feasible | 249 | 656 | 965 | 1,024 | 1,024 | 1,024 | 1,024 |
+
+The worst layout loses 0.28 pp. From 0.3 pp up, accuracy rules nothing out, and the choice is
+purely about speed.
+
+**Recipe ablation** (`recipe_ablation.csv`, all-INT8):
+
+| Recipe | Accuracy | Drop vs FP32 | KL from FP32 | Top-1 flips |
+|---|---|---|---|---|
+| careful (per-channel weights, percentile activations) | 95.68 | 0.18 pp | 1.8 × 10⁻³ | 0.48% |
+| naive (per-tensor weights, min/max activations) | 95.66 | 0.20 pp | 7.9 × 10⁻³ | 1.44% |
+
+**Finding:** the naive recipe looks equally good by accuracy (0.02 pp apart) but disturbs the
+output **4.4× more** by KL and flips **3× more** predictions. Its worst single block is again
+`layer1.0` (0.22 pp, 1.14% flips). The model's tolerance of INT8 is therefore partly a property
+of the careful recipe. Accuracy alone would have hidden this, while KL exposes it.
+
+#### 7.5.2 Runs 1–2 (1,000 images; history)
 Source: `results/accuracy/` from the first Kaggle benchmark run (`run-accuracy`, 177 s). These
-numbers use the 1,000-image `val_subset` of runs 1–2. Run 3 repeats everything on 5,000 images and
-adds KL divergence, bootstrap intervals and the recipe ablation.
+numbers use the 1,000-image `val_subset` of runs 1–2; the run-3 numbers on 5,000 images are in §7.5.1.
 
 | Precision | val_subset (n=1,000) | val (n=5,000) | test (n=5,000) |
 |---|---|---|---|
@@ -599,6 +656,51 @@ tested at budgets of 0.3 pp and below. This is reported as a finding; the pre-re
 are unchanged and the tighter ones are added separately and labelled (§6.1).
 
 ### 7.6 Result: Tesla T4 TensorRT study (Experiments 2–6)
+
+#### 7.6.1 Run 3: PrecisionPilot end to end
+Source: `results/t4/`, `results/tables/headline.md`, `final_picks.md`, `latency_error_summary.md`.
+TensorRT 10.16 with FP16 engine I/O; `run-gpu` took 4,934 s.
+
+**Final layouts (measured; 1 pp budget; `fig3_layouts_t4.png`, `fig6_speedups_t4.png`):**
+
+| Batch | Search's pick → measured | **Final (fastest of 5 timed)** | Speed-up vs FP16 | Checks | Test accuracy vs FP32 |
+|---|---|---|---|---|---|
+| 1 | `0001111110` → 0.58 ms | `0011111110`, **0.52 ms** | **1.98×** | 18 | +0.06 pp |
+| 8 | `1111111111` → 1.75 ms | `1111110111`, **1.29 ms** | **1.61×** | 23 | +0.08 pp |
+| 32 | `1111111111` → 3.03 ms | same, **3.03 ms** | **2.23×** | 23 | +0.16 pp |
+
+Across all 18 settings (3 batch sizes × 6 budgets):
+- **PrecisionPilot vs the original method:** faster in 17 of 18 settings and slower in 1. At
+  batch 1 it is 1.98× vs 1.00×, and at batch 32 2.23× vs 1.50×. Counting all-INT8 wherever the
+  budget allows it, PrecisionPilot is the fastest or tied for fastest in the same 17.
+- **Step 4 changed the answer in 10 of 18 settings:** all 6 at batch 1 (0.58 → 0.52 ms) and 4 at
+  batch 8 (1.75 → 1.29 ms; 1.83 → 1.30 ms at 0.1 pp). At batch 32 the model's pick was already
+  the fastest measured.
+- **The one loss (batch 8, 0.2 pp).** The five candidates were predicted at 0.99–1.13 ms and all
+  measured 1.75–2.0 ms. They are all near-all-INT8 layouts, which run slowly at batch 8 for a
+  reason the model does not capture. The original method's `0111111110` (1.35 ms) was never in
+  the shortlist. A larger *k*, or diversity in the shortlist, would likely fix this; neither has
+  been tested.
+
+**Search cost (`fig2_search_cost_t4.png`).** PrecisionPilot reached the exhaustive optimum *of
+its latency model* in all 18 settings, using 18–25 checks (50 at 0.1 pp, where the shortlist
+needed more checks to find five feasible layouts). Random search given the same number of checks
+averages 15–40% slower than that optimum. The original static greedy is 49% slower on average,
+because it ranks blocks by their isolated per-block timing.
+
+**Latency models, held-out engines (`fig4_latency_model_t4.png`):**
+
+| Batch | Additive: mean (max) error | Context-aware, held-out: mean (max) error |
+|---|---|---|
+| 1 | 19.3% (48.6%) | 6.4% (14.6%) |
+| 8 | 16.5% (36.7%) | **1.6% (5.1%)** |
+| 32 | 60.3% (113.2%) | **4.3% (7.0%)** |
+
+**Real INT8 vs simulation.** On 32 distinct engines run over the 5,000 test images, TensorRT
+accuracy matches the fake-quant simulation within 0.10 pp (mean 0.04 pp). Every verified layout
+is between 0.20 pp above and 0.02 pp below FP32.
+
+#### 7.6.2 Runs 1–2 (history: why the method was changed)
 Source: `results/t4/`, `results/figures/`, `results/tables/`. TensorRT 10.16 on a Kaggle Tesla T4,
 FP16 engine I/O (`notes` column of `lut.csv`: `trt=10.16.1.11 io=fp16`). The `run-gpu` stage took
 4,906 s (second run, with the context-model training set and memory footprints; the first additive-only run took 1,007 s). Accuracy-side numbers are from §7.5 and are hardware independent; the exhaustive table and
@@ -736,13 +838,26 @@ overhead, so compare configurations with each other rather than reading it as pu
   separately verified. Memory and latency can therefore disagree: at batch 1 the mixed pick is the
   fastest configuration but not the smallest.
 
+**Run 3 (`fig5_memory_t4.png`, 1 pp budget).** The numbers above are reproduced, now for
+PrecisionPilot's final layouts:
+
+| Batch | Layout | Weights (engine) | Activation scratch | GPU footprint |
+|---|---|---|---|---|
+| 1 | all-FP16 → PrecisionPilot `0011111110` | 22.6 → 11.7 MB (−48%) | 2.81 → 2.83 MB | 37.8 → 37.8 MB (±0%) |
+| 8 | all-FP16 → PrecisionPilot `1111110111` | 22.7 → 12.8 MB (−44%) | 19.3 → 5.0 MB (−74%) | 54.5 → 39.9 MB (**−27%**) |
+| 32 | all-FP16 → PrecisionPilot (all-INT8) | 22.6 → 11.5 MB (−49%) | 77.1 → 19.3 MB (−75%) | 132.1 → 75.5 MB (**−43%**) |
+
+At batch 1 the mixed layout saves weights but not total memory. The FP16↔INT8 boundaries need
+reformat buffers that cancel the saving. Memory and speed can disagree there: all-INT8 is the
+smallest (−11%) but PrecisionPilot's layout is the fastest.
+
 **Host RAM (normal memory).** The question was whether the computer's RAM also changes with
-precision. It should not in any meaningful way. The weights and activations live in GPU memory,
-and the host process holds the CUDA/TensorRT runtime (hundreds of MB, independent of the layout)
-plus a serialized engine of 11–23 MB while it is deserialized. Run 3 measures the increase in
-resident host memory per engine (`host_ram_mb`). The report and the demo show it only if it
-was measured, and the documentation will state the measured spread. GPU memory is the number to
-compare.
+precision. Run 3 measured the increase in the process's resident memory (`host_ram_mb`) when
+each of 213 engines was deserialized, given a context and run. The increase was **0 MB for 210
+engines and at most 2.5 MB** for the other three, with no relation to the layout. The weights and
+activations live in GPU memory, and the host process holds the CUDA/TensorRT runtime, whose size
+does not depend on precision. **Precision changes GPU memory, not RAM**, so the report compares
+GPU memory only.
 
 The whole chain is checked end to end by `python -m precisionpilot pipeline --smoke`. That run
 uses synthetic data, random weights and two mock GPU profiles; its numbers only show that the
@@ -801,7 +916,8 @@ quantize step is used. A test checks that it matches the native kernel bit for b
   represent effects that depend on more than a unit's immediate neighbours. Its error is measured on
   configurations held out from fitting. Both models are compared on real hardware (§7.6, Experiment 6).
   Step 4 limits the damage of model errors, but only among the five candidates it times. A fast
-  layout that the model ranks low is never timed.
+  layout that the model ranks low is never timed. This happened once in run 3 (batch 8, 0.2 pp;
+  §7.6.1).
 - TensorRT chooses kernels (tactics) per engine build, so measured latency has build-to-build
   variance that no static model captures.
 - Memory figures from TensorRT are for one engine at a static batch size; they exclude the CUDA
@@ -859,7 +975,7 @@ See [README.md](README.md) for environment setup on macOS, Windows and Kaggle. A
 | 6 | Plots and summary tables | done |
 | 7 | Web demo | done |
 | 9 | Context-aware latency model, dynamic greedy, memory metrics (added after the first T4 run exposed the additive model's error) | T4 re-run done (§7.6, §7.7); RTX 3050 Ti run pending |
-| 10 | PrecisionPilot rework: KL-ranked scan on 5,000 images with bootstrap CIs, measured shortlist (step 4), recipe ablation, host-RAM metric, six-figure report, story-style demo | code done; T4 run 3 pending |
+| 10 | PrecisionPilot rework: KL-ranked scan on 5,000 images with bootstrap CIs, measured shortlist (step 4), recipe ablation, host-RAM metric, six-figure report, story-style demo | done; T4 run 3 (§7.5.1, §7.6.1, §7.7); RTX 3050 Ti pending |
 | 8 | Final documentation | after run 3 and the RTX 3050 Ti run |
 
 ## 12. References

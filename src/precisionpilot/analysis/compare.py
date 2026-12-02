@@ -177,6 +177,8 @@ def memory_table(head: pd.DataFrame, budget: float) -> pd.DataFrame:
     h = head[np.isclose(head.budget_pp, budget)
              & head.method.isin(["all-FP16", "PrecisionPilot", "all-INT8"])].copy()
     for c in MEM_COLS:
+        if c == "host_ram_mb":      # ~0 MB per engine: a percentage saving is meaningless
+            continue
         base = h[h.method == "all-FP16"].set_index(["gpu", "batch_size"])[c]
         ref = h.set_index(["gpu", "batch_size"]).index.map(base.to_dict())
         h[f"{c}_saving_pct"] = 100.0 * (1 - h[c].to_numpy() / np.asarray(ref, dtype=float))

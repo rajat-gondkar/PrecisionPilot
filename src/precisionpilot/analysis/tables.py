@@ -48,7 +48,9 @@ def to_markdown(df: pd.DataFrame, floatfmt: str = ".2f") -> str:
         for c in cols:
             v = row[c]
             if isinstance(v, float):
-                cells.append("" if pd.isna(v) else format(v, floatfmt))
+                # KL divergences are ~1e-4: print them with significant digits, not 0.00
+                fmt = ".2e" if c.startswith("kl") else floatfmt
+                cells.append("" if pd.isna(v) else format(v, fmt))
             else:
                 cells.append(str(METHOD_LABELS.get(v, v)) if c == "method" else str(v))
         lines.append("| " + " | ".join(cells) + " |")

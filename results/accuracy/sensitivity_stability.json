@@ -1,0 +1,7 @@
+{
+  "n_images": 5000,
+  "n_boot": 200,
+  "rank_stability_accuracy_drop": 0.745090909090909,
+  "rank_stability_kl": 0.9930909090909091,
+  "pp_per_image": 0.02
+}

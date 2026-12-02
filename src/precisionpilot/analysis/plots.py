@@ -74,8 +74,9 @@ def plot_sensitivity(sens: pd.DataFrame, path: Path, stability: dict | None = No
     if n:
         one = 100.0 / n
         ax.axhspan(-one, one, color=GRID, alpha=0.7, lw=0)
-        ax.annotate(f"±1 image ({one:.2f} pp)", (len(sens) - 0.6, one), xytext=(0, 3),
-                    textcoords="offset points", ha="right", fontsize=8, color=TEXT_2)
+        ax.annotate(f"±1 image ({one:.2f} pp)", (-0.4, -one), xytext=(0, -3),
+                    textcoords="offset points", ha="left", va="top", fontsize=8,
+                    color=TEXT_2)
     ax.axhline(0, color=TEXT_2, lw=0.8)
     ax.set_xticks(x, names, rotation=35, ha="right")
     ax.set_ylabel("Top-1 drop vs FP16 (pp)")
@@ -134,12 +135,29 @@ def plot_search_cost(res: pd.DataFrame, curve: pd.DataFrame, path: Path,
         ax.set_ylim(bottom=-1)
     axes[0, 0].set_ylabel("Slower than the optimum (%)")
     axes[0, -1].legend(loc="upper right", fontsize=8)
-    rect = _title(fig, "PrecisionPilot gets near the optimum in about 20 evaluations; "
-                       "random search needs hundreds",
+    rect = _title(fig, _search_cost_title(res, curve, budget),
            f"Budget {budget:g} pp; latency from the context-aware model; random: mean ± std "
            "over 20 seeds.")
     fig.tight_layout(rect=rect)
     return _save(fig, path)
+
+
+def _search_cost_title(res: pd.DataFrame, curve: pd.DataFrame, budget: float) -> str:
+    """Headline from the data: PrecisionPilot's cost and gap vs what random search needs."""
+    p = res[(res.method == "pilot") & np.isclose(res.budget_pp, budget)]
+    if not len(p):
+        return "Accuracy evaluations needed to get near the optimum"
+    lo, hi = int(p.n_evals.min()), int(p.n_evals.max())
+    evals = f"{lo}" if lo == hi else f"{lo}–{hi}"
+    gap = float(p.gap_to_opt_pct.max())
+    where = "reaches the optimum" if gap < 0.5 else f"gets within {gap:.0f}% of the optimum"
+    rnd = res[(res.method == "random") & np.isclose(res.budget_pp, budget)]
+    tail = ""
+    if len(rnd):
+        g = rnd.groupby("batch_size").gap_to_opt_pct.mean()
+        tail = (f"; random search with as many lands {g.min():.0f}–{g.max():.0f}% slower "
+                "on average")
+    return f"PrecisionPilot {where} with {evals} evaluations{tail}"
 
 
 # 3 ------------------------------------------------------------------ layouts
@@ -287,8 +305,8 @@ def plot_memory(mem: pd.DataFrame, path: Path, gpu: str) -> Path:
                  f"GPU memory than FP16 at batch {bs}")
     sub = "Weights halve with INT8; activations shrink too, so the saving grows with batch size."
     if "host_ram_mb" in m.columns and m.host_ram_mb.notna().any():
-        sub += (f" Host RAM change on loading: {m.host_ram_mb.min():.0f} to "
-                f"{m.host_ram_mb.max():.0f} MB for every layout (not precision dependent).")
+        sub += (f" Host RAM grows by at most {m.host_ram_mb.max():.1f} MB when an engine loads, "
+                "for every layout: it does not depend on precision.")
     rect = _title(fig, title, sub)
     fig.tight_layout(rect=rect)
     return _save(fig, path)
