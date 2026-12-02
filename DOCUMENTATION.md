@@ -2,11 +2,16 @@
 
 *Living technical documentation and report source. Updated at the end of every project phase.*
 
-**Status:** Phases 0–7 implemented. Fine-tuning (§7.4), the accuracy stage (§7.5), the Tesla T4 TensorRT study with both latency models (§7.6) and the memory study (§7.7) are done. The RTX 3050 Ti run is pending.
+**Status:** All phases are implemented. Fine-tuning (§7.4), the accuracy stage (§7.5), the Tesla T4 TensorRT
+study (§7.6) and the memory study (§7.7) are done (T4 run 2). The project was then reworked into
+**PrecisionPilot** (§0, §5.6): KL-ranked search on 5,000 images, a measured shortlist and memory/RAM metrics.
+**T4 run 3**, which measures that method end to end, and the RTX 3050 Ti run are pending. Numbers marked
+*(run 2)* will be replaced by run-3 numbers.
 
 ---
 
 ## Table of contents
+0. [At a glance](#0-at-a-glance)
 1. [Introduction](#1-introduction)
 2. [Problem statement and claim](#2-problem-statement-and-claim)
 3. [Related work and novelty positioning](#3-related-work-and-novelty-positioning)
@@ -21,6 +26,54 @@
 12. [References](#12-references)
 
 ---
+
+## 0. At a glance
+
+**The question.** A ResNet-18 can run each of its 10 blocks in FP16 or in INT8. INT8 halves the
+size of weights and activations and is often faster, but not everywhere, and it can cost accuracy.
+That gives 2^10 = 1,024 layouts. *Can we find a fast layout that stays within an accuracy budget
+without testing all of them?*
+
+**PrecisionPilot in four steps** (§5.6):
+
+| Step | What it does | Cost |
+|---|---|---|
+| 1. **Scan** | Put one block at a time in INT8 and measure how much the output changes: KL divergence from FP32 plus accuracy drop, on 5,000 validation images | 11 accuracy checks |
+| 2. **Predict** | A latency model fitted to about 60 real TensorRT engines predicts any layout's speed, including the cost of every FP16↔INT8 switch | ~60 engine builds per batch size, no accuracy checks |
+| 3. **Search** | From all-FP16, repeatedly switch the block with the best *predicted speed gain per unit of output change*, while accuracy stays within the budget | ~5–10 checks |
+| 4. **Verify** | Time the pick and the model's next-fastest feasible layouts (5 in total) on real engines and keep the fastest *measured* one | ≤ 30 checks + 5 engines |
+
+**Headline results** *(Tesla T4, TensorRT 10, run 2; run 3 pending)*:
+- **Speed:** 1.75× faster than all-FP16 at batch 1, where the original additive method kept
+  everything in FP16 (1.00×), and 2.29× at batch 32 (§7.6).
+- **Memory:** run-time GPU memory falls by 43% at batch 32 and 27% at batch 8. Weights are 50%
+  smaller in every INT8-heavy layout (§7.7).
+- **Accuracy:** every selected layout is within ±0.2 pp of FP32 on 5,000 held-out test images, and
+  real TensorRT INT8 accuracy matches the simulation to ±0.1 pp.
+- **Search cost:** 16–20 accuracy checks instead of 1,024. Random search with the same number of
+  checks ends 5–35% slower than the optimum on average.
+- **Batch size matters:** the best layout changes with batch size, as the figures show. At batch 1
+  INT8 is slower for every block in isolation, yet a mostly-INT8 layout still wins in a full engine.
+
+**What did not work** *(kept in the report)*:
+- Per-block timings do not add up; the additive table is off by up to 107%. This is why step 2
+  models the switch costs.
+- The fitted model can still extrapolate badly, as at batch 8 with a 0.2 pp budget. This is why
+  step 4 times the shortlist.
+- A first-and-last-layer fragility was expected but not observed with careful INT8. A naive recipe
+  is reported as an ablation (§7.5).
+
+**Does it use less normal RAM (host memory)?** No, not in a way that depends on precision. The
+weights and activations live on the GPU. The process's host RAM is dominated by the CUDA/TensorRT
+runtime, and the per-engine increase is measured (`host_ram_mb`) only to show that it does not
+change with the layout (§7.7). **GPU memory is the number that matters.**
+
+**Figures** (`results/figures/`, one question each, §7.2): 1 which blocks INT8 disturbs ·
+2 checks needed to get near the optimum · 3 the chosen layout per batch size · 4 why per-block
+timings mislead · 5 run-time GPU memory · 6 measured speed-up per method.
+
+**Demo:** `python -m precisionpilot demo` (§7.8) lets you toggle blocks, replay the search step by
+step, compare batch sizes and memory, and classify your own image.
 
 ## 1. Introduction
 
@@ -112,18 +165,21 @@ The defensible contribution is a **lightweight, practical, accuracy-constrained 
 
 ## 4. System overview
 
-*(Filled in as modules land.)*
+```
+fine-tuned ResNet-18 ──► 10-unit view ──► INT8 calibration (1,000 images)
+                                   │
+       ┌───────────────────────────┴────────────────────────────┐
+ accuracy (fake-quant, 5,000 val images)        latency (TensorRT engines, per GPU × batch)
+ 1. Scan: KL + drop per unit                    2. Predict: context-aware model (~60 engines)
+       └───────────────────────────┬────────────────────────────┘
+                 3. Search: KL-ranked dynamic greedy within the budget
+                                   │
+                 4. Verify: time the pick + 4 next-fastest feasible layouts
+                                   │
+        final layout ──► held-out test accuracy · measured latency · GPU memory
+```
 
-```
-pretrained ResNet-18 ──► 10-unit view ──► calibration (INT8 ranges)
-                                   │
-          ┌────────────────────────┴───────────────────────┐
-  accuracy oracle (fake-quant, val split)     latency oracle (per-unit LUT, per GPU × batch)
-          └────────────────────────┬───────────────────────┘
-                     sensitivity scan ──► scoring ──► greedy (+ local search)
-                                   │
-            chosen config ──► held-out test accuracy + real TensorRT latency
-```
+The accuracy side runs once (it does not depend on the GPU); the latency side runs on every GPU.
 
 ## 5. Method
 
@@ -181,6 +237,11 @@ configurations, few enough to enumerate exhaustively as ground truth.
   - An INT8 unit takes an FP32 input, runs fake-quantized math and emits an FP16 output.
     This mirrors TensorRT, where INT8 kernels accumulate in INT32 and hand FP16 tensors to
     their FP16 neighbours.
+- **Recipe ablation (`quant.weight_granularity`, `quant.act_method`).** The *careful* recipe
+  above (per-channel weights, percentile activations) is used everywhere. A *naive* recipe (one
+  weight scale per layer, min/max activation ranges) is evaluated as an ablation
+  (`recipe_ablation.csv`). It tests whether the model's robustness to INT8 is a property of the
+  model or of the recipe.
 - **CPU-only FP16 emulation.** CPU half-precision convolutions are very slow, so CPU runs
   (smoke runs and tests) use FP32 compute with FP16-rounded weights and unit outputs.
   CUDA and MPS run native FP16.
@@ -229,6 +290,9 @@ Four memory numbers are reported for every configuration:
 - `gpu_footprint_mb`: **measured** drop in free GPU memory after deserializing the engine,
   creating its context, allocating the I/O buffers and running it once, taken with
   `torch.cuda.mem_get_info`. This is what the model occupies on the device on top of the CUDA context.
+- `host_ram_mb`: increase in the process's resident host memory (RSS, via `psutil`) over the same
+  steps. It is recorded to answer whether normal RAM depends on the layout. It is not expected to,
+  because weights and activations live on the GPU.
 
 #### 5.5.1 Context-aware latency model (`latency/context.py`)
 The additive lookup table assumes a unit costs the same in a full engine as alone. The first T4 run
@@ -257,6 +321,41 @@ fitted by **ridge regression** to full-engine latencies:
   error falls from 2.0% to 0.2% (`tests/test_context.py`). Real T4 numbers are in §7.6.
 
 ### 5.6 Search (`search/`)
+
+#### 5.6.1 PrecisionPilot (the proposed method)
+PrecisionPilot combines four pieces that are each simple; the point is how they fit together.
+1. **Scan** (`experiments/accuracy.py: run_sensitivity`). For each unit, the configuration with
+   only that unit in INT8 is run on all 5,000 validation images. Per image, the scan records
+   whether it is correct, the KL divergence between the FP32 and the configuration's softmax, and
+   whether the top-1 class flips. Per unit it reports the accuracy drop with a 95% bootstrap
+   interval (200 resamples), the mean KL and the flip rate. **KL is the ranking signal**: with
+   5,000 images an accuracy drop of one unit is a handful of images, so it is mostly noise. KL
+   uses the whole output distribution of every image. Its rank stability (Spearman correlation of
+   the unit ranking across bootstrap resamples) is reported next to that of the accuracy drop
+   (`sensitivity_stability.json`).
+2. **Predict** (§5.5.1). The context-aware latency model gives any configuration's latency for
+   free, including FP16↔INT8 boundary costs.
+3. **Search** (`greedy.py: greedy_dynamic` with `unit_cost` = the unit's KL). Start from all-FP16.
+   At each step, every FP16 unit is scored by `marginal predicted gain / max(KL_u, 1% of max KL)`
+   in the *current* configuration, and the best one is tried. It is kept if the accuracy check
+   passes and banned otherwise. Adjacent pairs are tried when no single flip gains anything. It
+   stops when nothing gains.
+4. **Verify** (`greedy.py: shortlist`, `experiments/verify.py`). The pick plus the configurations
+   the model predicts to be fastest, checked in predicted-latency order until there are
+   `search.shortlist_k = 5` feasible candidates. Each check is a counted evaluation, capped at 30
+   extra. Layouts that put in INT8 every unit of an already-infeasible one are skipped without
+   evaluation. All candidates are built as real TensorRT engines and timed, and the **fastest
+   measured** one is the final answer (`analysis/compare.py: final_picks`). This step exists
+   because run 2 showed the model can be wrong by up to 2× on layouts unlike its training set
+   (§7.6).
+
+The reported evaluation count for PrecisionPilot includes the scan, the search and the shortlist
+checks. Random search is given the same total.
+
+The **original method** (the plan this project started from) is `greedy-skip` under the additive
+table (§5.6.2, item 3). It is kept as the main comparison.
+
+#### 5.6.2 Building blocks and baselines
 All methods share an `Evaluator`:
 - It measures accuracy on validation data only.
 - It counts **distinct** accuracy evaluations; repeats are cached and not charged.
@@ -269,7 +368,7 @@ The methods:
 2. **Scoring.** `score_u = Δlatency_u / max(Δacc_u, ε)` with ε = 0.01 pp. Units whose INT8
    version is not faster get −∞ and are never flipped. Ties break by larger saving, then by
    unit index.
-3. **Greedy** (`greedy.py`, the proposed method). Start from all-FP16 and flip units in score
+3. **Greedy** (`greedy.py`, the original method as `greedy-skip`). Start from all-FP16 and flip units in score
    order. A flip that breaks the budget is backed off, then the search either continues with
    the next unit (`greedy-skip`, the main variant) or stops (`greedy-stop`). The cost is at
    most 11 + 10 evaluations.
@@ -308,6 +407,8 @@ into selection.
 | Timing | 20 warm-up runs, 100 timed runs, median + p95 reported, 1 s cooldown | `latency.*` |
 | Random seed | 42 | `seed` |
 | Selection data | validation split only; the test split is used only for final reporting | — |
+| Search / exhaustive accuracy | 5,000 images (= all of `val`; was 1,000 up to run 2) | `data.n_val_subset` |
+| Engines timed in step 4 | 5 per (batch size, budget) | `search.shortlist_k` |
 
 **Why there are supplementary budgets.** The pre-registered budgets and the main budget were set
 before any result existed and are unchanged. After the first accuracy run showed that *every*
@@ -327,7 +428,7 @@ is committed so that every machine uses identical indices (`src/precisionpilot/d
 | `calib` | CIFAR-10 train | 1,000 (100/class) | INT8 activation calibration |
 | `spare` | CIFAR-10 train | 1,000 | monitoring during fine-tuning |
 | `val` | CIFAR-10 test | 5,000 | sensitivity scan (Experiment 1) |
-| `val_subset` | first 1,000 of `val` (stratified) | 1,000 | all searches + the exhaustive accuracy table |
+| `val_subset` | all of `val` from run 3 on (first 1,000, stratified, up to run 2) | 5,000 | all searches + the exhaustive accuracy table |
 | `test` | CIFAR-10 test | 5,000 | **final reported numbers only** |
 
 `val` and `test` are disjoint, and `calib`/`spare` are excluded from fine-tuning.
@@ -349,8 +450,8 @@ accuracy stage that runs once and a latency stage that runs on every GPU:
 
 | Stage | Module | Runs on | Outputs |
 |---|---|---|---|
-| `run-accuracy` | `experiments/accuracy.py` | Kaggle T4 | `results/accuracy/reference.json` (FP32 / all-FP16 / all-INT8 on val_subset, val and test, plus seconds per evaluation), `accuracy_table.csv` (all 1,024 configs on val_subset), `sensitivity.csv` (Experiment 1, full val) |
-| `run-gpu` | `experiments/pipeline.py`, `search_suite.py`, `verify.py` | RTX 3050 Ti and T4 | `results/<gpu>/lut.csv`, `ctx_train.csv` + `ctx_model.csv` (context-aware latency model), `search_results.csv`, `random_curve.csv`, `verify.csv`, `engine_accuracy.csv`; `results/accuracy/final_test.csv` |
+| `run-accuracy` | `experiments/accuracy.py` | Kaggle T4 | `results/accuracy/reference.json` (FP32 / all-FP16 / all-INT8 on val_subset, val and test, plus seconds per evaluation), `accuracy_table.csv` (all 1,024 configs on val_subset), `sensitivity.csv` + `sensitivity_stability.json` (Experiment 1: drop with bootstrap CI, KL, flip rate, rank stability), `recipe_ablation.csv` (careful vs naive INT8) |
+| `run-gpu` | `experiments/pipeline.py`, `search_suite.py`, `verify.py` | RTX 3050 Ti and T4 | `results/<gpu>/lut.csv`, `ctx_train.csv` + `ctx_model.csv` (context-aware latency model; `ctx_train.csv` also carries memory for every fitted engine), `search_results.csv`, `shortlist.csv` (PrecisionPilot step 4 candidates), `random_curve.csv`, `verify.csv`, `engine_accuracy.csv`; `results/accuracy/final_test.csv` |
 | `report` | `analysis/report.py` | anywhere | `results/figures/*.png`, `results/tables/*.md / .csv` |
 
 **Exhaustive accuracy table (prefix-tree evaluation).**
@@ -376,10 +477,10 @@ switches the whole step off).
 
 **Search suite (Experiments 2–5).**
 - For each GPU × batch size {1, 8, 32} × budget {0.5, 1, 2 pp pre-registered; 0.1, 0.2, 0.3 pp
-  supplementary}, the suite runs: all-FP16,
-  all-INT8, greedy-skip (static), greedy-stop, greedy-skip + local search, greedy-dyn (dynamic),
-  random search (20 seeds,
-  each with the same number of evaluations as greedy-skip), and exhaustive search.
+  supplementary}, the suite runs: all-FP16, all-INT8, **PrecisionPilot** (`pilot`, with its
+  shortlist), greedy-skip (static), greedy-stop, greedy-skip + local search, greedy-dyn (dynamic,
+  accuracy-ranked), random search (20 seeds, each with the same number of evaluations as
+  PrecisionPilot) and exhaustive search.
 - It records the configuration, validation accuracy, drop vs FP32, estimated latency, speedup
   over all-FP16, gap to the optimum, number of evaluations and estimated search time.
 - `random_curve.csv` records random search's mean, std and median gap to the optimum at 5 …
@@ -387,49 +488,47 @@ switches the whole step off).
 
 **Verification (Experiment 6).**
 - For each batch size, the configurations worth reporting are built as full TensorRT engines
-  and timed. These are all-FP16, all-INT8, and greedy, greedy + local search, exhaustive and
-  the median random result at each budget.
+  and timed: all-FP16, all-INT8, every PrecisionPilot shortlist candidate, and the picks of
+  greedy-skip, greedy-dyn and exhaustive search at each budget.
 - Measured median and p95 latency, throughput, engine size and activation memory are compared
   with the lookup-table estimate.
 - The same engines are also run on the test split, giving **real** INT8 accuracy
   (`engine_accuracy.csv`) alongside the simulated test accuracy (`final_test.csv`).
 
 ### 7.2 Figures (`src/precisionpilot/analysis/`)
-| Figure | File | Shows |
+Six figures, each answering one question. `precisionpilot report` regenerates all of them, plus
+the tables, from the result CSVs.
+
+| Figure | File | Question |
 |---|---|---|
-| 1 | `fig1_sensitivity.png` | Accuracy drop per unit when only that unit is INT8 |
-| 2 | `fig2_cost_vs_quality_<gpu>_bs<b>_b<budget>.png` | **Main result:** latency gap to optimum vs number of evaluations; random curve (mean ± std) vs greedy variants vs exhaustive |
-| 3 | `fig3_acc_vs_latency_<gpu>_bs<b>_b<budget>.png` | All 1,024 configurations, the budget line, baselines and the chosen configurations |
-| 4 | `fig4_heatmap_<gpu>.png`, `fig4_heatmap_optimum_<gpu>.png` | INT8 vs FP16 per unit, for every batch size × budget (greedy and optimum) |
-| 5 | `fig5_heatmap_gpus.png` | Greedy selections side by side across GPUs |
-| 6 | `fig6_speedups.png`, `fig6_speedups_b<budget>.png` | Estimated speedup over all-FP16 by batch size and GPU (main budget, and one per supplementary budget) |
-| 7 | `fig7_lut_error.png` | Latency estimate vs measured: additive table and (held-out) context-aware model |
-| 8 | `fig8_memory_<gpu>.png` | Memory: model size, and measured GPU memory per batch size, for all-FP16 vs the selected mixed configuration vs all-INT8 |
-| 9 | `fig9_latency_models_<gpu>.png` | **Measured** latency of what each latency model selected (additive greedy vs context-aware greedy) next to all-FP16 and all-INT8 |
+| 1 | `fig1_sensitivity.png` | Which blocks does INT8 disturb? KL divergence and accuracy drop (95% CI) per block, with rank stability in the subtitle |
+| 2 | `fig2_search_cost_<gpu>.png` | How many accuracy checks are needed to get near the optimum? Random search (mean ± spread) vs PrecisionPilot, the original method and exhaustive search, at the tightest budget |
+| 3 | `fig3_layouts_<gpu>.png` | Which layout does PrecisionPilot choose at each batch size, and how fast is it (measured)? |
+| 4 | `fig4_latency_model_<gpu>.png` | Why can't per-block timings just be added up? Predicted vs measured latency for the additive table and the context-aware model (held-out layouts) |
+| 5 | `fig5_memory_<gpu>.png` | How much run-time GPU memory is saved? Footprint by batch size, and a weights / activations / buffers breakdown |
+| 6 | `fig6_speedups_<gpu>.png` | Measured speed-up over all-FP16 per method; hatched bars break the budget |
 
-Figures 2, 3 and 6 are produced for the main budget and for every supplementary budget.
-
-Tables: `summary.md/csv` (every method × GPU × batch × budget × latency model, with random search
-averaged over seeds), `sensitivity.md`, `verify.md`, `final_test.md`, `memory.md/csv`,
-`latency_model_comparison.md/csv` (measured latency of every selection under each model) and
-`latency_model_error.md/csv` (estimate error of both models).
+Tables (`results/tables/`): `headline` (the four headline methods, measured), `final_picks`
+(PrecisionPilot's shortlist outcome per setting), `memory`, `latency_error` (+ summary), `summary`
+(every method × GPU × batch × budget × latency model), `sensitivity`, `recipe_ablation` and
+`final_test`. `story.json` collects the headline numbers for this document and the demo.
 
 Figure style:
-- A fixed colour per method: the proposed greedy method is blue, random search orange and
-  exhaustive search aqua. Baselines are neutral gray with direct labels.
-- The heatmap uses a light and a dark step of a single blue ramp, with the text "FP16" or
-  "INT8" in every cell, so it doesn't rely on colour alone.
+- One colour per method throughout: PrecisionPilot blue, original method orange, random gray,
+  exhaustive green. The baselines are labelled directly.
+- Layout strips always print "FP16" or "INT8" in each block, so they don't rely on colour alone.
 
 ### 7.3 Status
 | # | Experiment | What it shows | Status |
 |---|---|---|---|
 | 1 | Per-unit sensitivity scan | Which units are fragile | **done** (§7.5) |
-| 2 | Search cost vs result quality | Evaluations vs final latency (main chart) | **done on T4** (§7.6) |
+| 2 | Search cost vs result quality | Evaluations vs final latency (main chart) | **done on T4** (§7.6); PrecisionPilot in run 3 |
 | 3 | Accuracy budget sweep (0.5/1/2 pp, plus supplementary 0.1/0.2/0.3) | Config change with budget | **done on T4** (§7.6) |
 | 4 | Batch-size variation (1/8/32) | Config change with batch size | **done on T4** (§7.6) |
 | 5 | Second GPU | Hardware dependence | T4 done; RTX 3050 Ti pending |
 | 6 | Latency estimation accuracy | LUT vs real TensorRT; additive vs context-aware model | **done on T4** (§7.6), both models |
-| 7 | Memory: FP16 vs mixed vs INT8 | Model size, activation and GPU memory | **done on T4** (§7.7), including measured GPU footprint |
+| 7 | Memory: FP16 vs mixed vs INT8 | Model size, activation and GPU memory, host RAM | **done on T4** (§7.7); host RAM in run 3 |
+| 8 | INT8 recipe ablation | Careful vs naive post-training quantization | run 3 |
 
 ### 7.4 Result: fine-tuning and FP32/FP16 baselines (Kaggle Tesla T4)
 Training ran for 8 epochs (3,000 steps) with AMP and took **426 s** (~52 s per epoch). The log
@@ -458,7 +557,9 @@ safe reference precision and the accuracy budget is effectively spent on INT8 al
 Source: `results/baselines/baselines_t4.json`.
 
 ### 7.5 Result: INT8 accuracy on the Tesla T4 (Experiment 1 and the exhaustive table)
-Source: `results/accuracy/` from the first Kaggle benchmark run (`run-accuracy`, 177 s).
+Source: `results/accuracy/` from the first Kaggle benchmark run (`run-accuracy`, 177 s). These
+numbers use the 1,000-image `val_subset` of runs 1–2. Run 3 repeats everything on 5,000 images and
+adds KL divergence, bootstrap intervals and the recipe ablation.
 
 | Precision | val_subset (n=1,000) | val (n=5,000) | test (n=5,000) |
 |---|---|---|---|
@@ -543,7 +644,7 @@ does **not** help much: it leaves bs 8 unchanged (still 0.58% off, 22 evaluation
 from 3.70% to 3.66% off (25 evaluations).
 
 **Experiment 6: how good are the two latency models?** (`results/t4/verify.csv`,
-`results/tables/latency_model_error.md`, `fig7_lut_error.png`, `fig9_latency_models_t4.png`).
+`results/tables/latency_error.md`, `fig4_latency_model_t4.png`, `fig6_speedups_t4.png`).
 Full TensorRT engines were built for the configurations the searches selected (12 / 17 / 16 at batch
 1 / 8 / 32). The context-aware model is scored only on configurations it was **not** fitted to
 (held-out: 10 / 13 / 12).
@@ -591,8 +692,13 @@ What this shows, honestly:
 - **Random search** with the same evaluation budget lands 20–35% above the model's optimum on
   average (additive: 5–11%), so the sensitivity-guided search still clearly wins on search cost
   (17–20 evaluations vs 1,024).
-- A natural follow-up is to add the model's top candidates to the verification step (re-measure the
-  top-k on the engine, then pick), which is cheap relative to 1,024 evaluations. Not done here.
+- The follow-up suggested by this result, re-measuring the model's top candidates on real engines
+  and keeping the fastest, **is now step 4 of PrecisionPilot** (§5.6.1). In these run-2 data the
+  shortlist at batch 8 / 0.2 pp would contain `0011111110` (1.44 ms measured) instead of the
+  2.22 ms pick. Run 3 measures it end to end.
+- Timing variance between engines is real: TensorRT picks tactics per build, so two layouts that
+  differ in one block can differ more than the model predicts (all-INT8 at batch 8: 1.76 ms;
+  `1111111110`: 0.98 ms). Step 4 measures rather than trusts these numbers.
 
 **Real INT8 accuracy vs the simulation** (`engine_accuracy.csv` vs `final_test.csv`, 5,000 test
 images): the TensorRT engines and the fake-quant simulation agree to within about ±0.1 pp, so the
@@ -601,7 +707,7 @@ simulation is a faithful accuracy proxy for the real kernels. No verified config
 which is within noise.
 
 ### 7.7 Memory: does mixing INT8 and FP16 save memory?
-Source: `results/tables/memory.md`, `fig8_memory_t4.png`, `verify.csv` (TensorRT 10.16, T4).
+Source: `results/tables/memory.md`, `fig5_memory_t4.png`, `verify.csv` (TensorRT 10.16, T4).
 `gpu_footprint_mb` is the measured drop in free GPU memory after loading the engine, creating its
 execution context and I/O buffers and running one batch. It includes the CUDA/TensorRT context
 overhead, so compare configurations with each other rather than reading it as pure model memory.
@@ -630,36 +736,53 @@ overhead, so compare configurations with each other rather than reading it as pu
   separately verified. Memory and latency can therefore disagree: at batch 1 the mixed pick is the
   fastest configuration but not the smallest.
 
+**Host RAM (normal memory).** The question was whether the computer's RAM also changes with
+precision. It should not in any meaningful way. The weights and activations live in GPU memory,
+and the host process holds the CUDA/TensorRT runtime (hundreds of MB, independent of the layout)
+plus a serialized engine of 11–23 MB while it is deserialized. Run 3 measures the increase in
+resident host memory per engine (`host_ram_mb`). The report and the demo show it only if it
+was measured, and the documentation will state the measured spread. GPU memory is the number to
+compare.
+
 The whole chain is checked end to end by `python -m precisionpilot pipeline --smoke`. That run
 uses synthetic data, random weights and two mock GPU profiles; its numbers only show that the
 code works and are not results.
 
 ### 7.8 Interactive demo (`src/precisionpilot/demo/`)
 `python -m precisionpilot demo` starts a small FastAPI server with a single-page frontend
-written in plain HTML, CSS and JavaScript, with no build step.
+written in plain HTML, CSS and JavaScript, with no build step. The page tells the project as a
+story, in the same order as this report, and every number on it is a real measurement or a real
+evaluation.
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /api/meta` | GPUs and batch sizes with results, unit names, reference accuracies, sensitivity |
-| `GET /api/select?gpu&batch_size&budget` | Greedy selection for **any** budget (0–10 pp), computed live from the exhaustive accuracy table and that GPU's latency table, with the exhaustive optimum, all-FP16 and all-INT8 for comparison. Measured TensorRT latency and test accuracy are attached where they exist |
+| `GET /api/story?gpu` | Everything the page needs in one request: units, the accuracy of all 1,024 layouts, the latency model per batch size, measured engines, sensitivity, PrecisionPilot's final picks, the headline table |
+| `GET /api/replay?gpu&batch_size&budget` | PrecisionPilot's search for one setting as an ordered list of steps (scan, search, shortlist), plus the shortlist with predicted and measured times and the final choice |
 | `GET /api/samples` | CIFAR-10 test images |
-| `GET /api/predict?sample_id&config` | Top-3 class probabilities from FP32 and from the chosen mixed-precision configuration |
+| `GET /api/predict?sample_id&config` | Top-3 class probabilities from FP32 and from the chosen layout |
 | `POST /api/upload?config` | The same, for an uploaded image (centre-cropped and resized to 32×32) |
 
-The page has three sections:
-- **Explore:** GPU, batch-size and budget controls; a strip showing each of the 10 units as
-  FP16 or INT8 with its sensitivity; four headline numbers (speedup, latency, accuracy change,
-  evaluations used); and a comparison table against the baselines.
-- **Predict:** live inference on sample or uploaded images.
-- **Method:** a three-step explanation.
+Page sections:
+1. **Idea:** ten clickable blocks. Toggling one updates time per batch (latency model, or the
+   measured time if that engine was built), accuracy, weight size and GPU memory instantly. The
+   presets are all-FP16, all-INT8 and PrecisionPilot's pick.
+2. **Search:** the four steps, and a replay you can play or step through. It shows each layout
+   checked, why, and the evaluation counter against 1,024, ending in the timed shortlist with
+   the fastest measured layout chosen.
+3. **Batch size:** PrecisionPilot's layout and speed-up at batch 1, 8 and 32 side by side.
+4. **Memory:** total GPU memory by batch size (line chart) and where it goes (stacked bars),
+   with tooltips. A host-RAM sentence appears only when it was measured.
+5. **Results:** the headline table (all-FP16, all-INT8, original method, PrecisionPilot), all
+   measured.
+6. **Try it:** classify a test image or your own upload with FP32 and with the current layout.
 
-Design:
-- One token system: a 4 px spacing scale, two type families (Inter and JetBrains Mono), a
-  neutral palette with one blue ramp that matches the report figures, one radius and one
-  shadow.
-- Selected light and dark themes, a responsive grid checked at 390 px and 1280 px, and
-  reduced-motion support.
-- Precision is always shown as text ("FP16"/"INT8") as well as colour.
+The batch-size and budget controls are shared across sections. A collapsible "How these numbers
+were measured" section holds the details.
+
+Design: one token system (a 4 px spacing scale, Inter + JetBrains Mono, a neutral palette with
+one blue ramp shared with the figures, one radius and shadow scale), separately tuned light and
+dark themes, and a responsive layout checked at 375 px and 1280 px. Precision is always written
+("FP16"/"INT8") as well as coloured.
 
 On Apple GPUs (MPS), which have no fused fake-quantization kernels, an equivalent hand-written
 quantize step is used. A test checks that it matches the native kernel bit for bit.
@@ -670,18 +793,24 @@ quantize step is used. A test checks that it matches the native kernel bit for b
 - Accuracy is measured with **simulated** INT8. The real TensorRT kernels can differ slightly,
   for example in rounding and fused-epilogue behaviour. TensorRT test accuracy of the chosen
   configurations is reported alongside the simulated numbers to quantify this.
-- The latency of a configuration is **estimated** additively from per-unit measurements. Real
-  engines fuse across unit boundaries and pay reformat costs at precision changes, so the
-  estimate's error is measured and reported (Experiment 6). On the T4 the error reaches +107%
-  (median |error| 15.6%) and measurably misleads the selection: the chosen configuration is
-  22–43% slower than all-INT8 at batch sizes 8 and 32 (§7.6).
+- The original method estimates a configuration's latency **additively** from per-unit
+  measurements. Real engines fuse across unit boundaries and pay reformat costs at precision
+  changes. On the T4 the error reaches +107% (median |error| 15.6%) and measurably misleads the
+  selection (§7.6). This motivated steps 2 and 4 of PrecisionPilot.
 - The context-aware model is itself an approximation (a linear model with boundary terms); it cannot
   represent effects that depend on more than a unit's immediate neighbours. Its error is measured on
   configurations held out from fitting. Both models are compared on real hardware (§7.6, Experiment 6).
+  Step 4 limits the damage of model errors, but only among the five candidates it times. A fast
+  layout that the model ranks low is never timed.
+- TensorRT chooses kernels (tactics) per engine build, so measured latency has build-to-build
+  variance that no static model captures.
 - Memory figures from TensorRT are for one engine at a static batch size; they exclude the CUDA
-  context and PyTorch's own allocator state.
-- Accuracies for all searches come from a 1,000-image subset (one image = 0.1 pp, standard error
-  about 0.6 pp). Differences of a few tenths of a point between configurations are within noise.
+  context and PyTorch's own allocator state. Host RSS deltas are noisy (allocator reuse) and are
+  only used to show that host RAM does not track precision.
+- Up to run 2, search accuracies came from 1,000 images (one image = 0.1 pp, standard error about
+  0.6 pp). From run 3 on they use 5,000 (0.02 pp per image, standard error about 0.27 pp).
+  Differences of a tenth of a point are still within noise, which is why the scan ranks units
+  by KL divergence rather than by accuracy drop.
 - All timing results so far are from a single GPU model (Kaggle T4, shared infrastructure; the
   exact GPU instance can vary between sessions).
 - On machines without CUDA (the Mac), latency comes only from the `mock` analytic backend.
@@ -712,7 +841,8 @@ See [README.md](README.md) for environment setup on macOS, Windows and Kaggle. A
 | `tests/test_experiments.py` | prefix-tree exhaustive table equals direct per-config evaluation; search suite invariants (exhaustive gap 0, nothing beats the optimum, search-time accounting, random curve); chosen configs; summary table; end-to-end smoke pipeline (all result files + figures); CLI |
 | `tests/test_quant.py` (export) | also: the exporter never moves the live GPU-resident modules to the CPU (regression test for a bug that would have broken the second batch size of the GPU run); the TensorRT INT8 flag is set exactly when the graph has Q/DQ nodes |
 | `tests/test_context.py` | feature construction with virtual FP16 ends; fitting set is unique, structured and deterministic; the model recovers a synthetic boundary-cost world exactly; ridge prior keeps a data-starved fit sane; save/load round trip; on the mock backend the context model has far lower held-out error than the additive table; weight size is 2 / 1 bytes per parameter; memory and latency-model comparison tables; error summary reports only held-out configurations |
-| `tests/test_demo.py` | page and static files; `/api/meta`; selection at arbitrary budgets (optimum costs 1,024 evaluations, greedy feasible and never better than the optimum, budget 0 gives no accuracy loss); input validation (unknown GPU or batch size, out-of-range budget, malformed config); sample and uploaded-image prediction; unreadable upload; not-ready state |
+| `tests/test_demo.py` | page and static files; `/api/story` (all 1,024 accuracies, latency model per batch size, picks and headline, GPU switch); `/api/replay` (scan first, phases in order, total ≥ search evaluations < 1,024, pick and final in the shortlist); input validation (unknown GPU or batch size, out-of-range budget, malformed config); sample and uploaded-image prediction; unreadable upload; not-ready state |
+| `tests/test_pilot.py` | PrecisionPilot: the KL `unit_cost` changes the flip order; the shortlist starts with the pick, is feasible, ordered by predicted latency, capped and skips supersets of infeasible layouts; bootstrap sensitivity table and rank stability; Spearman; per-tensor (naive) weight scales; host RSS helper |
 | `tests/test_search.py` (dynamic greedy) | also: dynamic greedy finds runs of INT8 units that the static greedy cannot (pair look-ahead), extends a run to reach the optimum, and equals static greedy on additive problems |
 | `tests/test_search.py` | 25 random synthetic problems with interacting units: greedy is always feasible, exhaustive equals brute force, local search never makes things worse; greedy optimal on additive problems; skip vs stop; fallbacks; random-search reproducibility and evaluation budget; neighbourhood; gap and Pareto front |
 
@@ -729,7 +859,8 @@ See [README.md](README.md) for environment setup on macOS, Windows and Kaggle. A
 | 6 | Plots and summary tables | done |
 | 7 | Web demo | done |
 | 9 | Context-aware latency model, dynamic greedy, memory metrics (added after the first T4 run exposed the additive model's error) | T4 re-run done (§7.6, §7.7); RTX 3050 Ti run pending |
-| 8 | Final documentation | — |
+| 10 | PrecisionPilot rework: KL-ranked scan on 5,000 images with bootstrap CIs, measured shortlist (step 4), recipe ablation, host-RAM metric, six-figure report, story-style demo | code done; T4 run 3 pending |
+| 8 | Final documentation | after run 3 and the RTX 3050 Ti run |
 
 ## 12. References
 
