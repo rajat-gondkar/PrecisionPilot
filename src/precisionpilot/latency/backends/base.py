@@ -40,6 +40,15 @@ class LatencyBackend(ABC):
         return {}
 
 
+def host_rss_bytes() -> int | None:
+    """Resident host memory (RAM) of this process, or None without ``psutil``."""
+    try:
+        import psutil
+    except ImportError:
+        return None
+    return int(psutil.Process().memory_info().rss)
+
+
 def get_backend(name: str, **kwargs) -> LatencyBackend:
     name = name.lower()
     if name == "mock":

@@ -60,7 +60,9 @@ def greedy_search(ev: Evaluator, n_units: int = 10, epsilon: float = 0.01,
     return make_result(method, ev, tuple(cfg), **extra)
 
 
-def greedy_dynamic(ev: Evaluator, n_units: int = 10, epsilon: float = 0.01) -> SearchResult:
+def greedy_dynamic(ev: Evaluator, n_units: int = 10, epsilon: float = 0.01,
+                   unit_cost: dict[int, float] | None = None,
+                   method: str = "greedy-dyn") -> SearchResult:
     """Context-aware greedy: re-score every unit in the *current* configuration at each step.
 
     The static greedy above ranks units once, by their isolated saving. With a latency model that
@@ -78,9 +80,17 @@ def greedy_dynamic(ev: Evaluator, n_units: int = 10, epsilon: float = 0.01) -> S
 
     Cost: 1 + N sensitivity evaluations plus one per flip or ban (a few dozen at most). With an
     additive latency model the order is identical to :func:`greedy_search`.
+
+    ``unit_cost`` replaces the accuracy drop as each unit's cost ``d_u`` (PrecisionPilot passes
+    the mean KL divergence from the same 1 + N scan evaluations: a continuous signal, where
+    top-1 drops of a few images are mostly noise). Costs are floored at 1% of the largest one.
     """
     sens = sensitivity_scan(ev, n_units)
-    cost = dict(zip(sens["unit"].astype(int), sens["drop_vs_fp16"].clip(lower=epsilon)))
+    if unit_cost is not None:
+        floor = max(max(unit_cost.values()), 1e-12) * 0.01
+        cost = {int(u): max(float(c), floor) for u, c in unit_cost.items()}
+    else:
+        cost = dict(zip(sens["unit"].astype(int), sens["drop_vs_fp16"].clip(lower=epsilon)))
     cfg = list(all_fp16(n_units))
     banned: set[int] = set()
     banned_pairs: set[tuple[int, int]] = set()
@@ -128,6 +138,48 @@ def greedy_dynamic(ev: Evaluator, n_units: int = 10, epsilon: float = 0.01) -> S
             trace.append((u, "backoff"))
     if not ev.feasible(cfg):
         cfg = list(all_fp16(n_units))
-    return make_result("greedy-dyn", ev, tuple(cfg), trace=trace,
+    return make_result(method, ev, tuple(cfg), trace=trace,
                        sensitivity_evals=n_units + 1,
                        fp16_units=[i for i, b in enumerate(cfg) if b == FP16])
+
+
+def shortlist(ev: Evaluator, pick, n_units: int = 10, k: int = 5,
+              max_extra_evals: int = 30) -> list[tuple[str, float, float, int]]:
+    """PrecisionPilot step 4: candidates worth timing on the real engine.
+
+    The search's pick plus the configurations the latency model predicts to be fastest that also
+    pass the accuracy check, checked in predicted-latency order (each check is one counted
+    evaluation, at most ``max_extra_evals``) until there are ``k`` candidates. A configuration
+    that puts in INT8 every unit of one already known to break the budget is skipped without an
+    evaluation (quantizing *more* is assumed not to recover accuracy). The caller times
+    every candidate on real hardware and keeps the fastest, which protects the final choice
+    against latency-model errors.
+
+    Returns ``(config, predicted_ms, val_acc, n_evals_so_far)`` tuples, the pick first.
+    """
+    from itertools import product
+
+    from precisionpilot.precision import cfg_to_str
+
+    def mask(c) -> int:
+        return int("".join(map(str, c)), 2)
+
+    pick = tuple(pick)
+    out = [(cfg_to_str(pick), ev.latency(pick), ev.accuracy(pick), ev.n_evals)]
+    start = ev.n_evals
+    bad = [mask(c) for c in ev.evaluated() if not ev.feasible(c)]
+    for cfg in sorted(product((0, 1), repeat=n_units), key=ev.latency):
+        if len(out) >= k or ev.n_evals - start >= max_extra_evals:
+            break
+        if cfg == pick:
+            continue
+        if ev.latency(cfg) >= ev.latency(all_fp16(n_units)):
+            break                         # not faster than doing nothing: stop looking
+        m = mask(cfg)
+        if any(b & m == b for b in bad):
+            continue                      # contains a known-bad set of INT8 units
+        if ev.feasible(cfg):
+            out.append((cfg_to_str(cfg), ev.latency(cfg), ev.accuracy(cfg), ev.n_evals))
+        else:
+            bad.append(m)
+    return out

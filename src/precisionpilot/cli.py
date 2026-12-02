@@ -119,6 +119,8 @@ def cmd_run_accuracy(args) -> int:
         acc.build_accuracy_table(ws)
     elif args.only == "sensitivity":
         acc.run_sensitivity(ws)
+    elif args.only == "recipe":
+        acc.run_recipe_ablation(ws)
     else:
         run_accuracy(ws)
     return 0
@@ -126,8 +128,8 @@ def cmd_run_accuracy(args) -> int:
 
 cmd_run_accuracy.add_args = lambda p: (
     _add_device(p),
-    p.add_argument("--only", choices=["reference", "table", "sensitivity"], default=None,
-                   help="run a single accuracy stage (default: all three)"),
+    p.add_argument("--only", choices=["reference", "table", "sensitivity", "recipe"],
+                   default=None, help="run a single accuracy stage (default: all)"),
 )
 
 

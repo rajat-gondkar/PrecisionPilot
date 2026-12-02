@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from precisionpilot.latency.backends.base import LatencyBackend
+from precisionpilot.latency.backends.base import LatencyBackend, host_rss_bytes
 from precisionpilot.latency.timing import TimingStats, cooldown, time_cuda
 
 
@@ -228,13 +228,16 @@ class TensorRTBackend(LatencyBackend):
         * ``activation_memory_mb``: TensorRT's per-context scratch memory for activations,
         * ``gpu_footprint_mb``: measured drop in free GPU memory after deserializing the engine,
           creating its context, allocating the I/O buffers and running it once (i.e. what the
-          model actually occupies on the device, on top of the CUDA context).
+          model actually occupies on the device, on top of the CUDA context),
+        * ``host_ram_mb``: growth of this process's resident host memory (RAM) over the same
+          steps (NaN without ``psutil``). Measured to check whether precision matters for RAM.
         """
         data = self.engine_bytes_for_config(mm, cfg, batch_size, image_size)
         footprint, eng_info = self._footprint(data)
         return {"engine_mb": len(data) / 1e6,
                 "activation_memory_mb": eng_info["activation"] / 1e6,
-                "gpu_footprint_mb": footprint / 1e6}
+                "gpu_footprint_mb": footprint / 1e6,
+                "host_ram_mb": eng_info["host"] / 1e6}
 
     @staticmethod
     def _footprint(data: bytes) -> tuple[int, dict]:
@@ -243,12 +246,16 @@ class TensorRTBackend(LatencyBackend):
         gc.collect()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
+        rss0 = host_rss_bytes()
         free0, _ = torch.cuda.mem_get_info()
         eng = TrtEngine(data)
         eng.run()
         torch.cuda.synchronize()
         free1, _ = torch.cuda.mem_get_info()
-        info = {"activation": eng.device_memory_bytes}
+        rss1 = host_rss_bytes()
+        info = {"activation": eng.device_memory_bytes,
+                "host": (rss1 - rss0) if rss0 is not None and rss1 is not None
+                else float("nan")}
         del eng
         gc.collect()
         torch.cuda.empty_cache()

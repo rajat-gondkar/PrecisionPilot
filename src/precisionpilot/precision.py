@@ -90,15 +90,16 @@ class QuantBasicBlock(nn.Module):
     """BasicBlock (BN already folded) with an optional quantizer on the residual branch."""
 
     def __init__(self, block: BasicBlock, method: str, percentile: float,
-                 quantize_residual: bool = True):
+                 quantize_residual: bool = True, weight_granularity: str = "channel"):
         super().__init__()
-        self.conv1 = QuantConv2d(block.conv1, method, percentile)
+        wg = weight_granularity
+        self.conv1 = QuantConv2d(block.conv1, method, percentile, wg)
         self.relu = nn.ReLU(inplace=False)
-        self.conv2 = QuantConv2d(block.conv2, method, percentile)
+        self.conv2 = QuantConv2d(block.conv2, method, percentile, wg)
         self.downsample = None
         if block.downsample is not None:
             conv = next(m for m in block.downsample if isinstance(m, nn.Conv2d))
-            self.downsample = QuantConv2d(conv, method, percentile)
+            self.downsample = QuantConv2d(conv, method, percentile, wg)
         self.residual_quant = ActQuantizer(method, percentile) if quantize_residual else None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -111,18 +112,20 @@ class QuantBasicBlock(nn.Module):
 
 
 def quantize_unit(unit: nn.Module, method: str = "percentile", percentile: float = 99.99,
-                  quantize_residual: bool = True) -> nn.Module:
+                  quantize_residual: bool = True, weight_granularity: str = "channel"
+                  ) -> nn.Module:
     """Return a fake-INT8 copy of a (BN-folded) unit."""
     unit = copy.deepcopy(unit)
+    wg = weight_granularity
     if isinstance(unit, BasicBlock):
-        return QuantBasicBlock(unit, method, percentile, quantize_residual)
+        return QuantBasicBlock(unit, method, percentile, quantize_residual, wg)
     if isinstance(unit, Head):
-        unit.fc = QuantLinear(unit.fc, method, percentile)
+        unit.fc = QuantLinear(unit.fc, method, percentile, wg)
         return unit
     if isinstance(unit, nn.Sequential):
         for name, m in list(unit._modules.items()):
             if isinstance(m, nn.Conv2d):
-                unit._modules[name] = QuantConv2d(m, method, percentile)
+                unit._modules[name] = QuantConv2d(m, method, percentile, wg)
         return unit
     raise TypeError(f"don't know how to quantize unit of type {type(unit).__name__}")
 
@@ -154,7 +157,8 @@ class MixedPrecisionModel(nn.Module):
 
     def __init__(self, model: UnitResNet, method: str = "percentile",
                  percentile: float = 99.99, quantize_residual: bool = True,
-                 mode: str = "sim", fp16_impl: str = "native"):
+                 mode: str = "sim", fp16_impl: str = "native",
+                 weight_granularity: str = "channel"):
         super().__init__()
         if mode not in {"sim", "export"}:
             raise ValueError("mode must be 'sim' or 'export'")
@@ -168,7 +172,8 @@ class MixedPrecisionModel(nn.Module):
         folded = fold_bn(model)
         self.fp32_units = nn.ModuleList(folded.units)
         self.int8_units = nn.ModuleList(
-            [quantize_unit(u, method, percentile, quantize_residual) for u in folded.units])
+            [quantize_unit(u, method, percentile, quantize_residual, weight_granularity)
+             for u in folded.units])
         if mode == "sim" and fp16_impl == "native":
             self.fp16_units = nn.ModuleList([copy.deepcopy(u).half() for u in folded.units])
         elif mode == "sim":
@@ -277,7 +282,7 @@ def build_mixed_model(model: UnitResNet, cfg, calib_x: np.ndarray, device,
     q = cfg.quant
     impl = "emulate" if torch.device(device).type == "cpu" else "native"
     mm = MixedPrecisionModel(model.cpu(), q.act_method, q.act_percentile,
-                             fp16_impl=impl).to(device)
+                             fp16_impl=impl, weight_granularity=q.weight_granularity).to(device)
     mm.calibrate(calib_x, device, cfg.data.eval_batch_size, cfg.data.image_size,
                  max_batches=max_batches if max_batches is not None else q.calib_batches)
     return mm.eval()

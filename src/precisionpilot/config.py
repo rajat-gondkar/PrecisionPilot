@@ -29,7 +29,7 @@ class DataCfg:
     n_calib: int = 1000
     n_spare: int = 1000
     n_val: int = 5000
-    n_val_subset: int = 1000
+    n_val_subset: int = 5000
     n_test: int = 5000
     eval_batch_size: int = 128
 
@@ -50,6 +50,7 @@ class QuantCfg:
     act_method: str = "percentile"
     act_percentile: float = 99.99
     calib_batches: int = 8
+    weight_granularity: str = "channel"   # "channel" (careful) | "tensor" (naive)
 
 
 @dataclass
@@ -75,6 +76,7 @@ class SearchCfg:
     random_seeds: int = 20
     epsilon: float = 0.01
     local_search: bool = True
+    shortlist_k: int = 5         # PrecisionPilot candidates timed on the real engine
 
 
 @dataclass

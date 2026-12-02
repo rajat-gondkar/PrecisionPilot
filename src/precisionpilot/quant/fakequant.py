@@ -44,9 +44,18 @@ def fake_quant_per_tensor(x: torch.Tensor, amax: float) -> torch.Tensor:
     return torch.fake_quantize_per_tensor_affine(x, scale, 0, QMIN, QMAX)
 
 
-def weight_scale_per_channel(w: torch.Tensor, axis: int = 0) -> torch.Tensor:
+def weight_scale_per_channel(w: torch.Tensor, axis: int = 0,
+                             granularity: str = "channel") -> torch.Tensor:
+    """One scale per output channel (``"channel"``, the careful recipe) or one shared scale for
+    the whole tensor (``"tensor"``, the naive recipe), returned per channel in both cases so the
+    same per-channel Q/DQ op serves both (identical maths, identical ONNX node type)."""
+    if granularity not in {"channel", "tensor"}:
+        raise ValueError(f"unknown weight granularity {granularity!r}")
     dims = [d for d in range(w.dim()) if d != axis]
-    return _symmetric_scale(w.detach().abs().amax(dim=dims)).float()
+    per_channel = w.detach().abs().amax(dim=dims)
+    if granularity == "tensor":
+        per_channel = torch.full_like(per_channel, float(per_channel.max()))
+    return _symmetric_scale(per_channel).float()
 
 
 def fake_quant_weight_per_channel(w: torch.Tensor, axis: int = 0,
@@ -65,8 +74,10 @@ class _WeightQuantMixin:
     """Caches per-channel weight scales as a buffer so ONNX export sees *constant* scales
     (TensorRT rejects Q/DQ scales computed inside the graph)."""
 
+    weight_granularity: str = "channel"
+
     def prepare_weights(self) -> None:
-        self.w_scale = weight_scale_per_channel(self._weight(), axis=0)
+        self.w_scale = weight_scale_per_channel(self._weight(), 0, self.weight_granularity)
         # weights are static: cache their fake-quantized values for fast simulation
         self._wq_cache = fake_quant_weight_per_channel(self._weight().detach(), 0, self.w_scale)
 
@@ -136,10 +147,12 @@ class ActQuantizer(nn.Module):
 
 
 class QuantConv2d(_WeightQuantMixin, nn.Module):
-    """Conv2d with fake-quantized input (per-tensor) and weight (per-channel)."""
+    """Conv2d with fake-quantized input (per-tensor) and weight (per-channel or per-tensor)."""
 
-    def __init__(self, conv: nn.Conv2d, method: str = "percentile", percentile: float = 99.99):
+    def __init__(self, conv: nn.Conv2d, method: str = "percentile", percentile: float = 99.99,
+                 weight_granularity: str = "channel"):
         super().__init__()
+        self.weight_granularity = weight_granularity
         self.conv = conv
         self.input_quant = ActQuantizer(method, percentile)
         self.weight_quant_enabled = True
@@ -158,8 +171,10 @@ class QuantConv2d(_WeightQuantMixin, nn.Module):
 
 
 class QuantLinear(_WeightQuantMixin, nn.Module):
-    def __init__(self, fc: nn.Linear, method: str = "percentile", percentile: float = 99.99):
+    def __init__(self, fc: nn.Linear, method: str = "percentile", percentile: float = 99.99,
+                 weight_granularity: str = "channel"):
         super().__init__()
+        self.weight_granularity = weight_granularity
         self.fc = fc
         self.input_quant = ActQuantizer(method, percentile)
         self.weight_quant_enabled = True

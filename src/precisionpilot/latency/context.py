@@ -192,8 +192,9 @@ def measure_training_set(mm, backend, batch_sizes: Iterable[int], image_size: in
     for bs in batch_sizes:
         for i, cfg in enumerate(cfgs):
             st = backend.measure_config(mm, cfg, bs, image_size)
+            info = backend.model_info(mm, cfg, bs, image_size)   # memory (engine is cached)
             rows.append({"gpu": backend.device_name, "backend": backend.name,
-                         "batch_size": bs, "config": cfg_to_str(cfg), **st.to_dict()})
+                         "batch_size": bs, "config": cfg_to_str(cfg), **st.to_dict(), **info})
             if i % 10 == 0:
                 log(f"context training: bs={bs} {i + 1}/{len(cfgs)} "
                     f"{cfg_to_str(cfg)} {st.median_ms:.3f} ms")

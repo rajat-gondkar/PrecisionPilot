@@ -34,6 +34,7 @@ def run_accuracy(ws, log=print) -> dict:
     ref = acc_exp.reference_accuracies(ws, log)
     acc_exp.build_accuracy_table(ws, log)
     acc_exp.run_sensitivity(ws, log=log)
+    acc_exp.run_recipe_ablation(ws, log=log)
     return ref
 
 
@@ -81,21 +82,28 @@ def run_gpu(ws, backend, gpu: str | None = None, skip_lut: bool = False,
 
     ref = acc_exp.load_reference(ws)
     table = TableAccuracy.from_csv(ws.accuracy_dir / "accuracy_table.csv")
+    unit_cost = None
+    sens_path = ws.accuracy_dir / "sensitivity.csv"
+    if sens_path.exists():
+        sens = pd.read_csv(sens_path)
+        if "kl" in sens.columns:   # PrecisionPilot ranks units by output change (KL)
+            unit_cost = dict(zip(sens["unit"].astype(int), sens["kl"].astype(float)))
     registered = list(cfg.budget.sweep_pp)
     supplementary = [b for b in cfg.budget.extra_pp if b not in registered]
-    results, curve = run_search_suite(table, ref["fp32_val_subset"], lut, gpu, bss,
-                                      sorted(registered + supplementary), cfg.search.random_seeds,
-                                      cfg.search.epsilon, ref.get("sec_per_eval", 0.0),
-                                      ws.mm.n_units, log, supplementary=supplementary,
-                                      ctx_model=ctx)
+    results, curve, short = run_search_suite(
+        table, ref["fp32_val_subset"], lut, gpu, bss, sorted(registered + supplementary),
+        cfg.search.random_seeds, cfg.search.epsilon, ref.get("sec_per_eval", 0.0),
+        ws.mm.n_units, log, supplementary=supplementary, ctx_model=ctx, unit_cost=unit_cost,
+        shortlist_k=cfg.search.shortlist_k)
     results.to_csv(gdir / "search_results.csv", index=False)
     curve.to_csv(gdir / "random_curve.csv", index=False)
+    short.to_csv(gdir / "shortlist.csv", index=False)
     log(f"saved {gdir / 'search_results.csv'}")
 
     out = {"gpu": gpu, "results": results}
     if not skip_verify:
         verify = run_verify(ws, backend, lut, results, bss, log, ctx=ctx,
-                            ctx_train=train_configs)
+                            ctx_train=train_configs, short=short)
         verify.to_csv(gdir / "verify.csv", index=False)
         log(f"saved {gdir / 'verify.csv'}")
         out["verify"] = verify
@@ -103,7 +111,7 @@ def run_gpu(ws, backend, gpu: str | None = None, skip_lut: bool = False,
     # held-out test accuracy of everything worth reporting (simulated INT8) ...
     pairs = []
     for bs in bss:
-        pairs += chosen_configs(results, bs)
+        pairs += chosen_configs(results, bs, short)
     uniq = list(dict(pairs).items())
     acc_exp.final_test(ws, [c for c, _ in uniq], [lbl for _, lbl in uniq], log)
     # ... and of the real engines, if the backend can run them (TensorRT)
@@ -124,7 +132,7 @@ def smoke(cfg_overrides: list[str] | None = None, log=print, threads: int = 2) -
     overrides = ["paths.results_dir=results/smoke", "data.image_size=16",
                  "data.eval_batch_size=64", "latency.reps=10", "search.random_seeds=3",
                  "latency.batch_sizes=[1,32]", "quant.calib_batches=1", "budget.extra_pp=[0.2]",
-                 "latency.context_random=4",
+                 "latency.context_random=4", "search.shortlist_k=3",
                  *(cfg_overrides or [])]
     cfg = load_config(overrides=overrides)
     ws = make_workspace(cfg, "cpu", fake=True, fake_size="tiny")

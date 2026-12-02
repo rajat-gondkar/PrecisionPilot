@@ -153,4 +153,5 @@ class MockBackend(LatencyBackend):
             act = max(act, peak)
         return {"weights_mb": weights / 1e6, "engine_mb": weights / 1e6 + 0.4,
                 "activation_memory_mb": act / 1e6,
-                "gpu_footprint_mb": weights / 1e6 + 0.4 + act / 1e6 + 1.0}
+                "gpu_footprint_mb": weights / 1e6 + 0.4 + act / 1e6 + 1.0,
+                "host_ram_mb": float("nan")}       # not modelled: there is no real engine

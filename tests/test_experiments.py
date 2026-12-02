@@ -42,7 +42,7 @@ def test_prefix_tree_table_matches_direct_evaluation(ws, table):
 
 def test_search_suite_and_chosen_configs(ws, table):
     lut = build_lut(ws.mm, MockBackend(reps=5), [1, 8], 16, log=lambda *_: None)
-    res, curve = run_search_suite(TableAccuracy(dict(zip(table.config, table.val_acc))),
+    res, curve, short = run_search_suite(TableAccuracy(dict(zip(table.config, table.val_acc))),
                                   float(table.val_acc.max()), lut, "mock", [1, 8], [0.2, 1.0],
                                   random_seeds=2, sec_per_eval=0.5, log=lambda *_: None,
                                   supplementary=[0.2])
@@ -50,23 +50,36 @@ def test_search_suite_and_chosen_configs(ws, table):
     assert kinds == {0.2: ["supplementary"], 1.0: ["pre-registered"]}
     assert set(curve.budget_kind) == {"supplementary", "pre-registered"}
     methods = set(res.method)
-    assert {"all-fp16", "all-int8", "greedy-skip", "greedy-stop", "greedy-skip+ls",
-            "greedy-dyn", "random", "exhaustive"} <= methods
+    assert {"all-fp16", "all-int8", "pilot", "greedy-skip", "greedy-dyn", "random",
+            "exhaustive"} == methods
     ex = res[res.method == "exhaustive"]
     assert (ex.gap_to_opt_pct.abs() < 1e-9).all() and (ex.n_evals == 1024).all()
-    feas = res[res.feasible & res.method.isin(["greedy-skip", "greedy-skip+ls", "random"])]
+    feas = res[res.feasible & res.method.isin(["pilot", "greedy-skip", "random"])]
     assert (feas.gap_to_opt_pct >= -1e-9).all()  # nothing beats the optimum
     assert (res.est_search_s == res.n_evals * 0.5).all()
     assert set(curve.n_evals) >= {5, 1024}
     assert (curve[curve.n_evals == 1024].gap_mean_pct.abs() < 1e-9).all()
 
-    pairs = chosen_configs(res, 8)
+    # PrecisionPilot's shortlist: its pick first, every candidate feasible, at most k
+    for (bs, b), grp in short.groupby(["batch_size", "budget_pp"]):
+        assert grp.is_pick.iloc[0] and grp.is_pick.sum() == 1 and len(grp) <= 5
+        assert (grp.drop_pp.iloc[1:] <= b + 1e-9).all() and grp.config.is_unique
+        pick = res[(res.method == "pilot") & (res.batch_size == bs) & (res.budget_pp == b)]
+        assert grp.config.iloc[0] == pick.config.iloc[0]
+        assert pick.n_evals.iloc[0] == grp.n_evals.max()  # shortlist checks are counted
+    rnd = res[res.method == "random"].merge(
+        res[res.method == "pilot"][["batch_size", "budget_pp", "n_evals"]],
+        on=["batch_size", "budget_pp"], suffixes=("", "_pilot"))
+    assert (rnd.n_evals <= rnd.n_evals_pilot).all()    # random gets the same budget
+
+    pairs = chosen_configs(res, 8, short)
     configs = [c for c, _ in pairs]
     assert len(configs) == len(set(configs))
     assert cfg_to_str(all_fp16()) in configs and cfg_to_str(all_int8()) in configs
+    assert set(short[short.batch_size == 8].config) <= set(configs)
 
     summ = summary_table(res)
-    assert len(summ) == 2 * 2 * 8  # bs x budget x methods (random aggregated)
+    assert len(summ) == 2 * 2 * 7  # bs x budget x methods (random aggregated)
     assert set(summ.budget_kind) == {"supplementary", "pre-registered"}
     assert (summ[summ.method == "random"].config == "(varies)").all()
     md = to_markdown(summ.head(3))
@@ -87,7 +100,15 @@ def test_smoke_pipeline_end_to_end(smoke_results):
     res = pd.read_csv(tmp_path / "mockampere" / "search_results.csv", dtype={"config": str})
     assert res.config.str.len().eq(10).all()
     assert set(res.latency_model) == {"additive", "context"}
-    assert "greedy-dyn" in set(res.method) and res.model_mb.notna().all()
+    assert "pilot" in set(res.method) and res.model_mb.notna().all()
+    assert (tmp_path / "mockampere" / "shortlist.csv").exists()
+    sens = pd.read_csv(tmp_path / "accuracy" / "sensitivity.csv")
+    assert {"kl", "kl_lo", "kl_hi", "drop_lo", "drop_hi", "flip_pct"} <= set(sens.columns)
+    assert (sens.kl_lo <= sens.kl + 1e-12).all() and (sens.kl <= sens.kl_hi + 1e-12).all()
+    rec = pd.read_csv(tmp_path / "accuracy" / "recipe_ablation.csv")
+    assert set(rec.recipe) == {"careful", "naive"} and len(rec) == 2 * 12
+    train = pd.read_csv(tmp_path / "mockampere" / "ctx_train.csv")
+    assert {"gpu_footprint_mb", "activation_memory_mb"} <= set(train.columns)
     mem = pd.read_csv(tmp_path / "tables" / "memory.csv")
     assert (mem[mem.name == "all-INT8"].model_mb_saving_pct.round() == 50).all()
     assert torch.get_num_threads() == 2

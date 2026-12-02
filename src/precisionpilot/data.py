@@ -16,7 +16,7 @@ Design notes
   calib        CIFAR train (1k)      INT8 activation-range calibration
   spare        CIFAR train (1k)      monitoring during fine-tuning
   val          CIFAR test  (5k)      sensitivity scan + all searches
-  val_subset   first 1k of val       fast search / exhaustive accuracy table
+  val_subset   val (all 5k by default) search / exhaustive accuracy table
   test         CIFAR test  (5k)      final reported numbers ONLY
   ===========  ====================  ==============================================
 """

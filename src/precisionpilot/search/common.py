@@ -111,6 +111,10 @@ class Evaluator:
     def feasible(self, cfg: Sequence[int]) -> bool:
         return self.drop(self.accuracy(cfg)) <= self.budget_pp + 1e-9
 
+    def evaluated(self) -> list[Config]:
+        """Every configuration evaluated so far (in evaluation order)."""
+        return list(self._cache)
+
     def is_cached(self, cfg: Sequence[int]) -> bool:
         return tuple(cfg) in self._cache
 

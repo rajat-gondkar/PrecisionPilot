@@ -6,8 +6,8 @@ import pandas as pd
 
 from precisionpilot.analysis.style import METHOD_LABELS
 
-SUMMARY_METHODS = ["all-fp16", "all-int8", "greedy-stop", "greedy-skip", "greedy-skip+ls",
-                   "greedy-dyn", "random", "exhaustive"]
+SUMMARY_METHODS = ["all-fp16", "all-int8", "pilot", "greedy-skip", "greedy-dyn", "random",
+                   "exhaustive"]
 
 
 def summary_table(results: pd.DataFrame) -> pd.DataFrame:
