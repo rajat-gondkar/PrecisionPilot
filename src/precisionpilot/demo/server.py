@@ -2,10 +2,10 @@
 
 Run:  python -m precisionpilot demo            (http://127.0.0.1:8000)
 
-* ``/api/meta``      GPUs, batch sizes, units, reference accuracies, sensitivity
-* ``/api/select``    greedy selection for (gpu, batch size, any budget) — computed live from the
-                     exhaustive accuracy table + that GPU's latency table, with the optimum and
-                     baselines for comparison
+* ``/api/story``     everything the page draws, for one GPU: the 1,024-layout accuracy table,
+                     both latency models, every real-engine measurement (latency + memory),
+                     sensitivity, PrecisionPilot's final picks and the headline comparison
+* ``/api/replay``    PrecisionPilot's search, step by step, for (gpu, batch size, budget)
 * ``/api/samples``   CIFAR-10 test images
 * ``/api/predict``   top-k predictions of FP32 vs a mixed-precision configuration
 * ``/api/upload``    same, for an uploaded image
@@ -20,123 +20,146 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from precisionpilot.analysis.compare import (
+    final_picks,
+    headline_table,
+    load_gpu,
+    measurements,
+)
 from precisionpilot.data import CIFAR10_CLASSES
 from precisionpilot.latency.context import ContextLatencyTable
 from precisionpilot.latency.lut import LatencyTable
 from precisionpilot.model import UNIT_NAMES
-from precisionpilot.precision import FP16, INT8, all_fp16, all_int8, str_to_cfg
+from precisionpilot.precision import FP16, INT8, all_configs, cfg_to_str, str_to_cfg
 from precisionpilot.search.common import Evaluator, TableAccuracy
-from precisionpilot.search.exhaustive import exhaustive_search
-from precisionpilot.search.greedy import greedy_dynamic, greedy_search
+from precisionpilot.search.greedy import greedy_dynamic, shortlist
 from precisionpilot.utils import load_json
 
 STATIC = Path(__file__).parent / "static"
 
 
+def _num(v):
+    """JSON-safe float (NaN -> None)."""
+    if v is None:
+        return None
+    v = float(v)
+    return None if np.isnan(v) else v
+
+
+def _records(df: pd.DataFrame) -> list[dict]:
+    return [{k: (_num(v) if isinstance(v, (float, np.floating)) else
+                 int(v) if isinstance(v, (np.integer,)) else
+                 bool(v) if isinstance(v, (np.bool_,)) else v)
+             for k, v in row.items()} for row in df.to_dict("records")]
+
+
 class DemoState:
-    """Loads result files once; answers selection queries; lazily loads the model."""
+    """Loads result files once; answers story / replay queries; lazily loads the model."""
 
     def __init__(self, cfg, results_dir: Path, fake: bool = False):
         self.cfg = cfg
         self.results = Path(results_dir)
         self.fake = fake
         acc = self.results / "accuracy"
-        self.reference = load_json(acc / "reference.json") if (acc / "reference.json").exists() \
-            else {}
-        self.table = None
-        if (acc / "accuracy_table.csv").exists():
-            self.table = TableAccuracy.from_csv(acc / "accuracy_table.csv")
-        self.sensitivity = pd.read_csv(acc / "sensitivity.csv") \
-            if (acc / "sensitivity.csv").exists() else None
-        self.final_test = pd.read_csv(acc / "final_test.csv", dtype={"config": str}) \
-            if (acc / "final_test.csv").exists() else None
+
+        def opt_csv(path):
+            return pd.read_csv(path, dtype={"config": str}) if path.exists() else None
+
+        self.reference = load_json(acc / "reference.json") \
+            if (acc / "reference.json").exists() else {}
+        self.acc_df = opt_csv(acc / "accuracy_table.csv")
+        self.table = TableAccuracy(dict(zip(self.acc_df.config, self.acc_df.val_acc))) \
+            if self.acc_df is not None else None
+        self.sensitivity = opt_csv(acc / "sensitivity.csv")
+        self.stability = load_json(acc / "sensitivity_stability.json") \
+            if (acc / "sensitivity_stability.json").exists() else None
+        self.recipes = opt_csv(acc / "recipe_ablation.csv")
+        self.final_test = opt_csv(acc / "final_test.csv")
         self.luts: dict[str, LatencyTable] = {}
         self.ctx: dict[str, ContextLatencyTable] = {}
-        self.verify: dict[str, pd.DataFrame] = {}
+        self.gpus: dict[str, dict] = {}
         for lut_path in sorted(self.results.glob("*/lut.csv")):
-            gpu = lut_path.parent.name
+            gdir = lut_path.parent
+            if not (gdir / "search_results.csv").exists():
+                continue
+            gpu = gdir.name
             self.luts[gpu] = LatencyTable.load(lut_path)
-            ctx_path = lut_path.parent / "ctx_model.csv"
-            if ctx_path.exists():
-                self.ctx[gpu] = ContextLatencyTable.load(ctx_path)
-            v = lut_path.parent / "verify.csv"
-            if v.exists():
-                self.verify[gpu] = pd.read_csv(v, dtype={"config": str})
+            if (gdir / "ctx_model.csv").exists():
+                self.ctx[gpu] = ContextLatencyTable.load(gdir / "ctx_model.csv")
+            self.gpus[gpu] = load_gpu(gdir)
         self._model_lock = threading.Lock()
         self._mm = None
         self._data = None
 
-    # ---------------------------------------------------------------- metadata
     @property
     def ready(self) -> bool:
         return self.table is not None and bool(self.luts) and "fp32_val_subset" in self.reference
 
-    def meta(self) -> dict:
-        sens = []
+    @property
+    def unit_cost(self) -> dict[int, float] | None:
+        s = self.sensitivity
+        if s is None or "kl" not in s.columns:
+            return None
+        return dict(zip(s.unit.astype(int), s.kl.astype(float)))
+
+    def latency_fn(self, gpu: str, bs: int):
+        return (self.ctx[gpu] if gpu in self.ctx else self.luts[gpu]).latency_fn(bs)
+
+    # ---------------------------------------------------------------- story
+    def story(self, gpu: str | None = None) -> dict:
+        if not self.ready:
+            return {"ready": False}
+        gpu = gpu or next(iter(self.gpus))
+        g = self.gpus[gpu]
+        lut = self.luts[gpu]
+        bss = lut.batch_sizes
+        params = []
+        if "params" in lut.df.columns:
+            p = lut.df.drop_duplicates("unit").sort_values("unit")
+            params = [int(v) for v in p["params"]]
+        acc = [None] * 1024
+        for c, a in zip(self.acc_df.config, self.acc_df.val_acc):
+            acc[int(c, 2)] = float(a)
+        latency = {}
+        for bs in bss:
+            d = {"fp16": [lut.unit_ms(bs, u, FP16) for u in range(len(UNIT_NAMES))],
+                 "int8": [lut.unit_ms(bs, u, INT8) for u in range(len(UNIT_NAMES))]}
+            if gpu in self.ctx:
+                d["context"] = [float(v) for v in self.ctx[gpu].models[bs].theta]
+            latency[str(bs)] = d
+        res = g["results"]
+        budgets = sorted(float(b) for b in res.budget_pp.unique())
+        sens = None
         if self.sensitivity is not None:
-            sens = [{"unit": int(r.unit), "name": r.name, "drop": float(r.drop_vs_fp16)}
-                    for r in self.sensitivity.itertuples()]
+            keep = [c for c in ("unit", "name", "drop_vs_fp16", "drop_lo", "drop_hi", "kl",
+                                "kl_lo", "kl_hi", "flip_pct", "n_images")
+                    if c in self.sensitivity.columns]
+            sens = _records(self.sensitivity[keep])
+        recipes = None
+        if self.recipes is not None:
+            r = self.recipes[self.recipes.label == "all-int8"]
+            recipes = _records(r[["recipe", "drop_vs_fp32", "kl", "flip_pct"]])
+        meas = measurements(g)
         return {
-            "ready": self.ready,
-            "results_dir": str(self.results),
-            "gpus": [{"id": g, "label": _gpu_label(g, lut.gpu), "batch_sizes": lut.batch_sizes,
-                      "backend": lut.backend, "has_context_model": g in self.ctx,
-                      "has_model_size": "params" in lut.df.columns}
-                     for g, lut in self.luts.items()],
-            "units": list(UNIT_NAMES),
-            "budgets": list(self.cfg.budget.sweep_pp),
-            "main_budget": self.cfg.budget.main_pp,
+            "ready": True, "gpu": gpu, "gpus": [{"id": k, "label": _gpu_label(k, v.gpu)}
+                                                for k, v in self.luts.items()],
+            "gpu_label": _gpu_label(gpu, lut.gpu),
+            "units": list(UNIT_NAMES), "params": params, "batch_sizes": bss,
+            "budgets": budgets, "main_budget": self.cfg.budget.main_pp,
             "reference": {k: v for k, v in self.reference.items()
                           if isinstance(v, (int, float))},
-            "sensitivity": sens,
+            "accuracy": acc, "latency": latency,
+            "latency_model": "context" if gpu in self.ctx else "additive",
+            "measured": _records(meas), "sensitivity": sens, "stability": self.stability,
+            "recipes": recipes,
+            "picks": _records(final_picks(g)),
+            "headline": _records(headline_table(g, self.final_test)),
             "classes": list(CIFAR10_CLASSES),
         }
 
-    # ---------------------------------------------------------------- selection
-    def select(self, gpu: str, batch_size: int, budget: float,
-               latency_model: str | None = None) -> dict:
-        """``latency_model``: "context" (default when fitted) or "additive"."""
-        if latency_model is None:
-            latency_model = "context" if gpu in self.ctx else "additive"
-        if latency_model == "context" and gpu not in self.ctx:
-            raise KeyError(f"no context-aware latency model for {gpu}")
-        return _select_cached(self, gpu, int(batch_size), round(float(budget), 2), latency_model)
-
-    def _measured(self, gpu: str, batch_size: int, config: str) -> dict | None:
-        v = self.verify.get(gpu)
-        if v is None:
-            return None
-        row = v[(v.batch_size == batch_size) & (v.config == config)]
-        if not len(row):
-            return None
-        r = row.iloc[0]
-        out = {"median_ms": float(r.measured_median_ms), "p95_ms": float(r.measured_p95_ms),
-               "throughput_ips": float(r.throughput_ips)}
-        for col in ("engine_mb", "activation_memory_mb", "gpu_footprint_mb"):
-            if col in r.index and pd.notna(r[col]):
-                out[col] = float(r[col])
-        return out
-
-    def _test_acc(self, config: str) -> float | None:
-        if self.final_test is None:
-            return None
-        row = self.final_test[self.final_test.config == config]
-        return float(row.test_acc.iloc[0]) if len(row) else None
-
-    def _describe(self, name, res, gpu, bs, fp16_lat, opt_lat) -> dict:
-        lut = self.luts[gpu]
-        size = lut.model_mb(res.cfg) if "params" in lut.df.columns else None
-        fp16_size = lut.model_mb(all_fp16()) if size is not None else None
-        return {
-            "model_mb": size,
-            "size_saving_pct": (100.0 * (1 - size / fp16_size) if size is not None else None),
-            "method": name, "config": res.config, "val_acc": res.val_acc,
-            "drop_pp": res.drop_pp, "feasible": res.feasible, "n_evals": res.n_evals,
-            "est_latency_ms": res.latency, "speedup": fp16_lat / res.latency,
-            "gap_pct": 100.0 * (res.latency - opt_lat) / opt_lat,
-            "measured": self._measured(gpu, bs, res.config),
-            "test_acc": self._test_acc(res.config),
-        }
+    # ---------------------------------------------------------------- replay
+    def replay(self, gpu: str, bs: int, budget: float) -> dict:
+        return _replay_cached(self, gpu, int(bs), round(float(budget), 2))
 
     # ---------------------------------------------------------------- predictions
     def _ensure_model(self):
@@ -191,37 +214,41 @@ class DemoState:
         return out
 
 
-@lru_cache(maxsize=512)
-def _select_cached(state: DemoState, gpu: str, bs: int, budget: float,
-                   latency_model: str = "additive") -> dict:
-    if not state.ready:
-        raise RuntimeError("results not available")
-    lut = state.luts[gpu]
-    lat = (state.ctx[gpu] if latency_model == "context" else lut).latency_fn(bs)
+@lru_cache(maxsize=256)
+def _replay_cached(state: DemoState, gpu: str, bs: int, budget: float) -> dict:
+    """PrecisionPilot's search for one setting, as a list of steps the page can animate."""
+    lat = state.latency_fn(gpu, bs)
     ref = state.reference["fp32_val_subset"]
-
-    def ev():
-        return Evaluator(state.table, lat, ref, budget)
-
-    ex, _ = exhaustive_search(ev())
-    eps = state.cfg.search.epsilon
-    greedy = (greedy_dynamic(ev(), epsilon=eps) if latency_model == "context"
-              else greedy_search(ev(), epsilon=eps))
-    fp16_lat, opt = lat(all_fp16()), ex.latency
-    from precisionpilot.search.common import make_result
-
-    rows = [state._describe("greedy", greedy, gpu, bs, fp16_lat, opt),
-            state._describe("optimum", ex, gpu, bs, fp16_lat, opt),
-            state._describe("all-fp16", make_result("all-fp16", ev(), all_fp16()), gpu, bs,
-                            fp16_lat, opt),
-            state._describe("all-int8", make_result("all-int8", ev(), all_int8()), gpu, bs,
-                            fp16_lat, opt)]
-    units = [{"unit": i, "name": n,
-              "precision": "int8" if greedy.config[i] == "1" else "fp16",
-              "fp16_ms": lut.unit_ms(bs, i, FP16), "int8_ms": lut.unit_ms(bs, i, INT8)}
-             for i, n in enumerate(UNIT_NAMES)]
+    ev = Evaluator(state.table, lat, ref, budget)
+    res = greedy_dynamic(ev, len(UNIT_NAMES), state.cfg.search.epsilon,
+                         unit_cost=state.unit_cost, method="pilot")
+    n_search = ev.n_evals
+    short = shortlist(ev, res.cfg, len(UNIT_NAMES), k=state.cfg.search.shortlist_k)
+    trace = {}
+    for unit, what in res.extra.get("trace", []):
+        trace.setdefault(what, []).append(unit)
+    steps = []
+    for i, h in enumerate(ev.history):
+        phase = "scan" if i <= len(UNIT_NAMES) else ("search" if i < n_search else "shortlist")
+        drop = ref - h.acc
+        steps.append({"config": h.config, "phase": phase, "val_acc": h.acc,
+                      "drop_pp": drop, "feasible": drop <= budget + 1e-9,
+                      "predicted_ms": h.latency, "n_evals": h.n_evals})
+    meas = measurements(state.gpus[gpu]) if gpu in state.gpus else pd.DataFrame()
+    timed = []
+    for c, pred, a, _ in short:
+        m = meas[(meas.batch_size == bs) & (meas.config == c)] if len(meas) else meas
+        timed.append({"config": c, "predicted_ms": pred, "drop_pp": ref - a,
+                      "measured_ms": _num(m.measured_ms.iloc[0]) if len(m) else None})
+    known = [t for t in timed if t["measured_ms"] is not None]
+    final = min(known, key=lambda t: t["measured_ms"])["config"] if known else res.config
+    best = min(all_configs(len(UNIT_NAMES)),
+               key=lambda c: (lat(c) if ev.drop(state.table(c)) <= budget + 1e-9
+                              else float("inf")))
     return {"gpu": gpu, "batch_size": bs, "budget": budget, "reference_acc": ref,
-            "latency_model": latency_model, "methods": rows, "units": units, "space": 1024}
+            "steps": steps, "search_evals": n_search, "total_evals": ev.n_evals,
+            "pick": res.config, "shortlist": timed, "final": final,
+            "optimum": cfg_to_str(best), "optimum_ms": lat(best), "space": 1024}
 
 
 def _gpu_label(slug: str, name: str) -> str:
@@ -265,12 +292,14 @@ def create_app(state: DemoState):
             raise HTTPException(400, "config must be a 10-character 0/1 string")
         return config
 
-    @app.get("/api/meta")
-    def meta():
-        return state.meta()
+    @app.get("/api/story")
+    def story(gpu: str | None = None):
+        if gpu is not None and gpu not in state.gpus:
+            raise HTTPException(404, f"unknown gpu {gpu}")
+        return state.story(gpu)
 
-    @app.get("/api/select")
-    def select(gpu: str, batch_size: int, budget: float, latency_model: str | None = None):
+    @app.get("/api/replay")
+    def replay(gpu: str, batch_size: int, budget: float):
         if not state.ready:
             raise HTTPException(409, "No results yet: run the accuracy and GPU stages first.")
         if gpu not in state.luts:
@@ -279,12 +308,7 @@ def create_app(state: DemoState):
             raise HTTPException(404, f"batch size {batch_size} not measured on {gpu}")
         if not 0 <= budget <= 10:
             raise HTTPException(400, "budget must be between 0 and 10 pp")
-        if latency_model not in (None, "context", "additive"):
-            raise HTTPException(400, "latency_model must be 'context' or 'additive'")
-        try:
-            return state.select(gpu, batch_size, budget, latency_model)
-        except KeyError as e:
-            raise HTTPException(404, str(e.args[0])) from e
+        return state.replay(gpu, batch_size, budget)
 
     @app.get("/api/samples")
     def samples(n: int = 12):
